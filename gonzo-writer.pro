@@ -3,7 +3,7 @@ QT += core gui qml quick quickcontrols2 dbus
 CONFIG += c++17 release link_pkgconfig
 PKGCONFIG += hunspell
 QMAKE_CXXFLAGS += -Wextra
-DEFINES += GONZO_VERSION=\\\"0.2.0\\\"
+DEFINES += GONZO_VERSION=\\\"0.3.0\\\"
 
 TARGET = gonzo-writer
 TEMPLATE = app

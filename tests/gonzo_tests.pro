@@ -2,7 +2,7 @@ QT += core gui qml quick quickcontrols2 testlib dbus
 CONFIG += c++17 testcase link_pkgconfig
 PKGCONFIG += hunspell
 QMAKE_CXXFLAGS += -Wextra
-DEFINES += GONZO_VERSION=\\\"0.2.0\\\"
+DEFINES += GONZO_VERSION=\\\"0.3.0\\\"
 TARGET = gonzo_tests
 TEMPLATE = app
 

@@ -16,7 +16,7 @@
 #include "translator.h"
 
 #ifndef GONZO_VERSION
-#define GONZO_VERSION "0.2.0"
+#define GONZO_VERSION "0.3.0"
 #endif
 
 int main(int argc, char *argv[]) {
