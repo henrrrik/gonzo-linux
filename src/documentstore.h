@@ -58,6 +58,9 @@ public:
                                     bool *deleted = nullptr);
 
     // Per-window recovery slot locked while this window is open.
+    QString prepareRecoveryBasePath();
+    static bool writeRecoveryFiles(const QString &basePath, const QString &originalPath,
+                                   const QString &text, const QByteArray &recordedBaseline);
     bool writeRecoveryDraft(const QString &originalPath, const QString &text,
                             const QByteArray &recordedBaseline);
     void clearRecoveryDraft();

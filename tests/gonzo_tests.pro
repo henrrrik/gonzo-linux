@@ -1,6 +1,8 @@
 QT += core gui qml quick quickcontrols2 testlib dbus
 CONFIG += c++17 testcase link_pkgconfig
 PKGCONFIG += hunspell
+QMAKE_CXXFLAGS += -Wextra
+DEFINES += GONZO_VERSION=\\\"0.2.0\\\"
 TARGET = gonzo_tests
 TEMPLATE = app
 
@@ -17,6 +19,8 @@ HEADERS += \
     ../src/portalfilepicker.h \
     ../src/portalprinter.h \
     ../src/printer.h \
+    ../src/searchcontroller.h \
+    ../src/settingsstore.h \
     ../src/spellchecker.h \
     ../src/textmetrics.h \
     ../src/theme.h \
@@ -32,6 +36,8 @@ SOURCES += \
     ../src/markdown.cpp \
     ../src/portalfilepicker.cpp \
     ../src/portalprinter.cpp \
+    ../src/searchcontroller.cpp \
+    ../src/settingsstore.cpp \
     ../src/spellchecker.cpp \
     ../src/textmetrics.cpp \
     ../src/theme.cpp \

@@ -22,12 +22,22 @@ qreal MarkdownHighlighter::headingScale(int level) {
 void MarkdownHighlighter::setTheme(const Theme *theme) {
     if (!theme)
         return;
-    m_foreground = QColor(theme->foreground());
-    m_muted = QColor(theme->muted());
-    m_accent = QColor(theme->accent());
-    m_accentForeground = QColor(theme->accentForeground());
-    m_codeBackground = QColor(theme->codeBackground());
-    m_linkColor = QColor(theme->linkColor());
+    const QColor fg(theme->foreground());
+    const QColor muted(theme->muted());
+    const QColor accent(theme->accent());
+    const QColor accentFg(theme->accentForeground());
+    const QColor codeBg(theme->codeBackground());
+    const QColor link(theme->linkColor());
+    if (fg == m_foreground && muted == m_muted && accent == m_accent
+        && accentFg == m_accentForeground && codeBg == m_codeBackground && link == m_linkColor) {
+        return;
+    }
+    m_foreground = fg;
+    m_muted = muted;
+    m_accent = accent;
+    m_accentForeground = accentFg;
+    m_codeBackground = codeBg;
+    m_linkColor = link;
     rebuildFormats();
     rehighlight();
 }
@@ -41,8 +51,34 @@ void MarkdownHighlighter::setBaseFont(const QFont &font) {
 }
 
 void MarkdownHighlighter::setSpellChecker(const SpellChecker *checker, bool enabled) {
+    if (m_spellChecker == checker && m_spellCheckEnabled == enabled)
+        return;
     m_spellChecker = checker;
     m_spellCheckEnabled = enabled;
+    rehighlight();
+}
+
+void MarkdownHighlighter::clearSearchMatches(const QList<int> &previousMatches) {
+    if (m_searchQuery.isEmpty() && m_currentMatchStart == -1)
+        return;
+    m_searchQuery.clear();
+    m_currentMatchStart = -1;
+    if (!document())
+        return;
+
+    // For sparse matches, re-highlight only the blocks that had highlights
+    // instead of scanning the entire document.
+    if (previousMatches.size() <= 128) {
+        int lastBlockNum = -1;
+        for (const int pos : previousMatches) {
+            const QTextBlock block = document()->findBlock(pos);
+            if (block.isValid() && block.blockNumber() != lastBlockNum) {
+                lastBlockNum = block.blockNumber();
+                rehighlightBlock(block);
+            }
+        }
+        return;
+    }
     rehighlight();
 }
 
@@ -76,6 +112,14 @@ void MarkdownHighlighter::rebuildFormats() {
 
     m_headingBaseFormat = QTextCharFormat();
     m_headingBaseFormat.setForeground(m_foreground);
+
+    const qreal basePt = m_baseFont.pointSizeF() > 0.0 ? m_baseFont.pointSizeF() : 13.0;
+    for (int level = 1; level <= 6; ++level) {
+        QTextCharFormat fmt;
+        fmt.setFontWeight(QFont::Bold);
+        fmt.setFontPointSize(basePt * headingScale(level));
+        m_headingFormats[level - 1] = fmt;
+    }
 
     m_boldFormat = QTextCharFormat();
     m_boldFormat.setFontWeight(QFont::Bold);
@@ -115,6 +159,11 @@ void MarkdownHighlighter::rebuildFormats() {
 void MarkdownHighlighter::mergeFormat(int start, int length, const QTextCharFormat &overlay) {
     if (length <= 0)
         return;
+    if (!m_blockHasFormats) {
+        setFormat(start, length, overlay);
+        m_blockHasFormats = true;
+        return;
+    }
     const int end = start + length;
     int runStart = start;
     QTextCharFormat runBase = format(runStart);
@@ -135,21 +184,22 @@ void MarkdownHighlighter::mergeFormat(int start, int length, const QTextCharForm
 
 void MarkdownHighlighter::highlightBlock(const QString &text) {
     ++m_highlightBlockCount;
-    // 1. Markdown paragraph styling (bounded at 4,096 UTF-16 code units).
-    if (!text.isEmpty() && text.size() <= Markdown::kMaxParagraphLength) {
-        const QList<MarkdownSpan> spans = Markdown::paragraphSpans(text);
-        const qreal basePt = m_baseFont.pointSizeF() > 0.0 ? m_baseFont.pointSizeF() : 13.0;
+    m_blockHasFormats = false;
 
-        for (const MarkdownSpan &span : spans) {
+    const bool checkSpell = m_spellChecker && m_spellCheckEnabled && m_spellChecker->isAvailable();
+    ParagraphAnalysis analysis;
+
+    // 1. Markdown paragraph styling (bounded at 4,096 UTF-16 code units).
+    // Computes both spans and spelling exclusions in a single pass.
+    if (!text.isEmpty() && text.size() <= Markdown::kMaxParagraphLength) {
+        analysis = Markdown::analyzeParagraph(text);
+        for (const MarkdownSpan &span : std::as_const(analysis.spans)) {
             switch (span.style) {
-            case MarkdownStyle::Heading: {
-                QTextCharFormat headingBlockFmt;
-                headingBlockFmt.setFontWeight(QFont::Bold);
-                headingBlockFmt.setFontPointSize(basePt * headingScale(span.headingLevel));
-                mergeFormat(0, static_cast<int>(text.size()), headingBlockFmt);
+            case MarkdownStyle::Heading:
+                mergeFormat(0, static_cast<int>(text.size()),
+                            m_headingFormats[std::clamp(span.headingLevel, 1, 6) - 1]);
                 mergeFormat(span.start, span.length, m_headingBaseFormat);
                 break;
-            }
             case MarkdownStyle::Marker:
                 mergeFormat(span.start, span.length, m_markerFormat);
                 break;
@@ -169,14 +219,15 @@ void MarkdownHighlighter::highlightBlock(const QString &text) {
                 // Code runs last and resets font/weight so emphasis inside
                 // backticks displays as plain monospace code.
                 setFormat(span.start, span.length, m_codeFormat);
+                m_blockHasFormats = true;
                 break;
             }
         }
     }
 
-    // 2. Optional Hunspell spell checking (skips inline code and link URLs).
-    if (m_spellChecker && m_spellCheckEnabled && m_spellChecker->isAvailable()) {
-        const QList<TextRange> misspelled = m_spellChecker->misspelledRanges(text);
+    // 2. Optional Hunspell spell checking (reuses exclusions from step 1).
+    if (checkSpell && !text.isEmpty() && text.size() <= Markdown::kMaxParagraphLength) {
+        const QList<TextRange> misspelled = m_spellChecker->misspelledRanges(text, analysis.spellingExclusions);
         for (const TextRange &r : misspelled)
             mergeFormat(r.start, r.length, m_spellErrorFormat);
     }

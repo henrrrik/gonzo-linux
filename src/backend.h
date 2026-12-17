@@ -2,6 +2,8 @@
 
 #include "documentstore.h"
 #include "markdown.h"
+#include "searchcontroller.h"
+#include "settingsstore.h"
 #include "spellchecker.h"
 #include "textmetrics.h"
 
@@ -13,9 +15,11 @@
 #include <QPointer>
 #include <QString>
 #include <QStringList>
+#include <QThreadPool>
 #include <QTimer>
 #include <QUrl>
 #include <QVariantMap>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 
@@ -36,7 +40,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString displayTitle READ displayTitle NOTIFY documentChanged)
     Q_PROPERTY(bool modified READ modified NOTIFY modifiedChanged)
     Q_PROPERTY(int wordCount READ wordCount NOTIFY wordCountChanged)
-    Q_PROPERTY(qint64 utf8Bytes READ utf8Bytes NOTIFY wordCountChanged)
+    Q_PROPERTY(qint64 utf8Bytes READ utf8Bytes NOTIFY utf8BytesChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
     Q_PROPERTY(bool statusIsError READ statusIsError NOTIFY statusChanged)
     Q_PROPERTY(QString fontFamily READ fontFamily NOTIFY typographyChanged)
@@ -50,6 +54,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString searchQuery READ searchQuery NOTIFY searchChanged)
     Q_PROPERTY(int searchMatchCount READ searchMatchCount NOTIFY searchChanged)
     Q_PROPERTY(int currentSearchIndex READ currentSearchIndex NOTIFY searchChanged)
+    Q_PROPERTY(QString unsavedPromptText READ unsavedPromptText NOTIFY pendingActionChanged)
 
 public:
     static constexpr qreal kDefaultFontSize = 13.0;
@@ -62,6 +67,7 @@ public:
                      const QString &stateDirectory = {},
                      const QString &configDirectory = {},
                      const QStringList &spellSearchDirs = {},
+                     const QString &initialLanguage = {},
                      QObject *parent = nullptr);
     ~Backend() override;
 
@@ -75,15 +81,16 @@ public:
     bool statusIsError() const { return m_statusIsError; }
     QString fontFamily() const { return m_fontFamily; }
     qreal fontSize() const { return m_fontSize; }
-    qreal columnWidth() const;
+    qreal columnWidth() const { return m_columnWidth; }
     QStringList recentFiles() const { return m_recentFiles; }
     bool spellCheckAvailable() const { return m_spellChecker && m_spellChecker->isAvailable(); }
     bool spellCheckEnabled() const { return m_spellCheckEnabled && spellCheckAvailable(); }
     bool conflictPending() const { return m_conflictPending; }
     bool canRevert() const { return !m_filePath.isEmpty(); }
-    QString searchQuery() const { return m_searchQuery; }
-    int searchMatchCount() const { return static_cast<int>(m_searchMatches.size()); }
-    int currentSearchIndex() const { return m_currentSearchIndex; }
+    QString searchQuery() const { return m_search.query(); }
+    int searchMatchCount() const { return m_search.matchCount(); }
+    int currentSearchIndex() const { return m_search.currentIndex(); }
+    QString unsavedPromptText() const;
 
     QString documentText() const;
     QTextDocument *textDocument() const;
@@ -150,7 +157,9 @@ public:
     void setLanguage(const QString &languageCode);
     void flushAutoSaveNow();
     void flushRecoveryNow();
+    void waitForBackgroundIo();
     bool hasPendingRecovery() const { return m_recoveryTimer.isActive(); }
+    const QList<int> &searchMatches() const { return m_search.matches(); }
 
 public slots:
     void retranslate();
@@ -159,12 +168,14 @@ signals:
     void documentChanged();
     void modifiedChanged();
     void wordCountChanged();
+    void utf8BytesChanged();
     void statusChanged();
     void typographyChanged();
     void recentFilesChanged();
     void spellCheckChanged();
     void conflictChanged();
     void searchChanged();
+    void pendingActionChanged();
     void unsavedChangesRequested();
     void externalChangeDetected(bool deleted, bool locallyModified);
     void closeApproved();
@@ -185,11 +196,14 @@ private slots:
 private:
     enum class PendingAction { None, Close, OpenDialog, OpenPath };
 
-    void loadTextIntoDocument(const QString &text);
+    void loadTextIntoDocument(const QString &text, qint64 knownUtf8Bytes = -1);
     void applyBlockMargins();
     void applyZoomFont();
+    void updateColumnWidth();
+    void emitMetricsSignals();
     void openDialogNow();
     bool openFileNow(const QString &path);
+    void setPendingAction(PendingAction action, const QString &openPath = {});
     void executePendingAction();
     QByteArray serializedBytes() const;
     void recordFileStat(const QString &path);
@@ -200,20 +214,16 @@ private:
     void setModified(bool modified);
     void watchCurrentFile();
     void unwatchCurrentFile();
+    void syncSearchHighlight();
     void refreshSearchMatches(int anchorPos, bool keepIndex = false);
-    void updateSearchMatchesForEdit(int position, int charsRemoved, int charsAdded);
-    QVariantMap currentMatchMap() const;
-    QString settingsPath() const;
-    void loadSettings();
     void scheduleSaveSettings();
-    void saveSettingsNow() const;
     QFont baseFont() const;
 
     Theme *m_theme = nullptr;
     FilePicker *m_filePicker = nullptr;
     Printer *m_printer = nullptr;
     DocumentStore m_store;
-    QString m_configDir;
+    SettingsStore m_settings;
     std::unique_ptr<SpellChecker> m_spellChecker;
 
     QPointer<QTextDocument> m_document;
@@ -222,7 +232,9 @@ private:
     QString m_filePath;
     QString m_cachedText;
     TextMetrics m_metrics;
+    int m_lastWordCount = 0;
     qint64 m_utf8Bytes = 0;
+    qint64 m_lastUtf8Bytes = 0;
     bool m_usesCrlf = false;
     QByteArray m_baselineSha256;
     QByteArray m_recordedBaseline;
@@ -236,6 +248,7 @@ private:
     bool m_loading = false;
     bool m_handledContentsChange = false;
     bool m_revertingOversized = false;
+    bool m_batchReplacing = false;
     bool m_conflictPending = false;
     bool m_autoSaveSuspended = false;
     PendingAction m_pendingAction = PendingAction::None;
@@ -247,19 +260,18 @@ private:
 
     QString m_fontFamily;
     qreal m_fontSize = kDefaultFontSize;
+    qreal m_columnWidth = 520.0;
     bool m_spellCheckEnabled = true;
 
     QStringList m_recentFiles;
-
-    QString m_searchQuery;
-    QList<int> m_searchMatches;
-    int m_currentSearchIndex = -1;
+    SearchController m_search;
 
     QTimer m_autoSaveTimer;
     QElapsedTimer m_autoSaveFirstDirty;
     QTimer m_recoveryTimer;
     QElapsedTimer m_recoveryFirstDirty;
-    QTimer m_settingsSaveTimer;
     QFileSystemWatcher m_fileWatcher;
     QTimer m_fileCheckTimer;
+    QThreadPool m_ioPool;
+    std::shared_ptr<std::atomic<bool>> m_alive = std::make_shared<std::atomic<bool>>(true);
 };

@@ -15,6 +15,10 @@
 #include "theme.h"
 #include "translator.h"
 
+#ifndef GONZO_VERSION
+#define GONZO_VERSION "0.2.0"
+#endif
+
 int main(int argc, char *argv[]) {
     QStringList rawArgs;
     rawArgs.reserve(argc);
@@ -26,18 +30,20 @@ int main(int argc, char *argv[]) {
         qputenv("QT_QPA_PLATFORM", "offscreen");
         QCoreApplication cliApp(argc, argv);
         cliApp.setApplicationName(QStringLiteral("gonzo-writer"));
-        cliApp.setApplicationVersion(QStringLiteral("0.2.0"));
+        cliApp.setApplicationVersion(QStringLiteral(GONZO_VERSION));
         return Cli::run(cliApp.arguments());
     }
 
     QGuiApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("gonzo-writer"));
-    app.setApplicationVersion(QStringLiteral("0.2.0"));
+    app.setApplicationVersion(QStringLiteral(GONZO_VERSION));
 
     // Matches the window to gonzo-writer.desktop so Wayland (app_id) and the
-    // Omarchy launcher pick up the installed icon.
+    // Omarchy launcher pick up the installed (or live-themed) icon. The bundled
+    // resource covers running directly from build/.
     app.setDesktopFileName(QStringLiteral("gonzo-writer"));
-    app.setWindowIcon(QIcon::fromTheme(QStringLiteral("gonzo-writer")));
+    app.setWindowIcon(QIcon::fromTheme(QStringLiteral("gonzo-writer"),
+                                       QIcon(QStringLiteral(":/gonzo-writer.svg"))));
 
     QQuickStyle::setStyle(QStringLiteral("Material"));
 
@@ -50,8 +56,7 @@ int main(int argc, char *argv[]) {
     PortalFilePicker filePicker;
     PortalPrinter printer;
     KineticScroller scroller;
-    Backend backend(&theme, &filePicker, &printer);
-    backend.setLanguage(translator.language());
+    Backend backend(&theme, &filePicker, &printer, {}, {}, {}, translator.language());
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);

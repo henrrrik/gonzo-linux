@@ -4,7 +4,9 @@
 #include <QColor>
 #include <QDBusConnection>
 #include <QDBusMessage>
-#include <QDBusReply>
+#include <QDBusPendingCall>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
 #include <QDBusVariant>
 #include <QDir>
 #include <QFile>
@@ -15,6 +17,7 @@
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTextStream>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
@@ -88,10 +91,7 @@ Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl)
     connect(&m_debounce, &QTimer::timeout, this, &Theme::reload);
 
     if (m_usePortal) {
-        bool known = false;
-        const bool portalDark = detectPortalDarkMode(&known);
-        if (known)
-            m_portalDarkMode = portalDark;
+        queryPortalDarkModeAsync();
         QDBusConnection::sessionBus().connect(
             QStringLiteral("org.freedesktop.portal.Desktop"),
             QStringLiteral("/org/freedesktop/portal/desktop"),
@@ -190,6 +190,14 @@ void Theme::handleHyprlandEventSocket() {
             m_hyprEventFd = -1;
             break;
         } else {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                break;
+            // Fatal socket error (e.g. compositor exit): disable notifier to avoid CPU spin.
+            m_hyprEventNotifier.reset();
+            ::close(m_hyprEventFd);
+            m_hyprEventFd = -1;
             break;
         }
     }
@@ -236,28 +244,32 @@ QString Theme::selectionForeground() const {
     return readableForeground(m_selection);
 }
 
-bool Theme::detectPortalDarkMode(bool *known) const {
-    if (known)
-        *known = false;
+void Theme::queryPortalDarkModeAsync() {
     QDBusMessage call = QDBusMessage::createMethodCall(
         QStringLiteral("org.freedesktop.portal.Desktop"),
         QStringLiteral("/org/freedesktop/portal/desktop"),
         QStringLiteral("org.freedesktop.portal.Settings"),
         QStringLiteral("Read"));
     call << QStringLiteral("org.freedesktop.appearance") << QStringLiteral("color-scheme");
-    const QDBusReply<QDBusVariant> reply = QDBusConnection::sessionBus().call(call, QDBus::Block, 150);
-    if (!reply.isValid())
-        return true;
-    const QVariant inner = reply.value().variant();
-    const uint scheme = inner.canConvert<QDBusVariant>()
-        ? inner.value<QDBusVariant>().variant().toUInt()
-        : inner.toUInt();
-    if (scheme == 1 || scheme == 2) {
-        if (known)
-            *known = true;
-        return scheme == 1;
-    }
-    return true;
+    auto *watcher = new QDBusPendingCallWatcher(
+        QDBusConnection::sessionBus().asyncCall(call, 150), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
+        const QDBusPendingReply<QDBusVariant> reply = *w;
+        w->deleteLater();
+        if (!reply.isValid())
+            return;
+        const QVariant inner = reply.value().variant();
+        const uint scheme = inner.canConvert<QDBusVariant>()
+            ? inner.value<QDBusVariant>().variant().toUInt()
+            : inner.toUInt();
+        if (scheme == 1 || scheme == 2) {
+            const bool dark = (scheme == 1);
+            if (dark != m_portalDarkMode) {
+                m_portalDarkMode = dark;
+                reload();
+            }
+        }
+    });
 }
 
 void Theme::handlePortalSettingChanged(const QString &nameSpace, const QString &key,

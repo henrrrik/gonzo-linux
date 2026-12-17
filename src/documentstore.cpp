@@ -1,5 +1,6 @@
 #include "documentstore.h"
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
@@ -43,11 +44,11 @@ RawReadResult readBoundedBytes(const QString &inputPath) {
         const int err = errno;
         if (err == ENOENT) {
             res.notFound = true;
-            res.error = QStringLiteral("File not found.");
+            res.error = QCoreApplication::translate("DocumentStore", "File not found.");
         } else if (err == EACCES || err == EPERM) {
-            res.error = QStringLiteral("Permission denied.");
+            res.error = QCoreApplication::translate("DocumentStore", "Permission denied.");
         } else {
-            res.error = QStringLiteral("Gonzo opens regular local files.");
+            res.error = QCoreApplication::translate("DocumentStore", "Gonzo opens regular local files.");
         }
         return res;
     }
@@ -55,7 +56,7 @@ RawReadResult readBoundedBytes(const QString &inputPath) {
     struct stat info {};
     if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
         ::close(fd);
-        res.error = QStringLiteral("Gonzo opens regular local files.");
+        res.error = QCoreApplication::translate("DocumentStore", "Gonzo opens regular local files.");
         return res;
     }
 
@@ -76,7 +77,8 @@ RawReadResult readBoundedBytes(const QString &inputPath) {
             if (errno == EINTR)
                 continue;
             ::close(fd);
-            res.error = QStringLiteral("Could not read file: %1").arg(QString::fromLocal8Bit(std::strerror(errno)));
+            res.error = QCoreApplication::translate("DocumentStore", "Could not read file: %1")
+                            .arg(QString::fromLocal8Bit(std::strerror(errno)));
             return res;
         }
         if (n == 0)
@@ -85,7 +87,7 @@ RawReadResult readBoundedBytes(const QString &inputPath) {
         if (data.size() > DocumentStore::kMaxFileBytes) {
             ::close(fd);
             res.oversized = true;
-            res.error = QStringLiteral("This document exceeds Gonzo's 16 MB limit.");
+            res.error = QCoreApplication::translate("DocumentStore", "This document exceeds Gonzo's 16 MB limit.");
             return res;
         }
     }
@@ -150,17 +152,19 @@ ReadFileResult DocumentStore::readFile(const QString &path) {
     QStringDecoder decoder(QStringDecoder::Utf8, QStringDecoder::Flag::Stateless);
     QString text = decoder.decode(raw.bytes);
     if (decoder.hasError()) {
-        out.error = QStringLiteral("Gonzo opens UTF-8 Markdown and plain text files.");
+        out.error = QCoreApplication::translate("DocumentStore", "Gonzo opens UTF-8 Markdown and plain text files.");
         return out;
     }
 
-    if (!text.isEmpty() && text.at(0).unicode() == 0xFEFF)
+    const bool hadBom = !text.isEmpty() && text.at(0).unicode() == 0xFEFF;
+    if (hadBom)
         text.remove(0, 1);
 
     out.ok = true;
     out.text = std::move(text);
     out.sha256 = sha256(raw.bytes);
-    out.utf8Bytes = out.text.toUtf8().size();
+    // raw.bytes is already validated UTF-8; avoid a second multi-MB re-encode.
+    out.utf8Bytes = raw.bytes.size() - (hadBom ? 3 : 0);
     return out;
 }
 
@@ -168,7 +172,7 @@ WriteFileResult DocumentStore::writeFile(const QString &path, const QByteArray &
                                          const QByteArray &expectedBaseline, bool checkConflict) {
     WriteFileResult out;
     if (utf8Bytes.size() > kMaxFileBytes) {
-        out.error = QStringLiteral("This document exceeds Gonzo's 16 MB limit.");
+        out.error = QCoreApplication::translate("DocumentStore", "This document exceeds Gonzo's 16 MB limit.");
         return out;
     }
 
@@ -180,17 +184,19 @@ WriteFileResult DocumentStore::writeFile(const QString &path, const QByteArray &
         if (!current.ok) {
             if (!current.notFound) {
                 out.conflict = true;
-                out.error = QStringLiteral("The file changed outside Gonzo. Your edits have not overwritten it.");
+                out.error = QCoreApplication::translate(
+                    "DocumentStore", "The file changed outside Gonzo. Your edits have not overwritten it.");
                 return out;
             }
             // If the original file was deleted while editing, require explicit Save As or Save confirmation.
             out.conflict = true;
-            out.error = QStringLiteral("The file was moved or deleted outside Gonzo.");
+            out.error = QCoreApplication::translate("DocumentStore", "The file was moved or deleted outside Gonzo.");
             return out;
         }
         if (sha256(current.bytes) != expectedBaseline) {
             out.conflict = true;
-            out.error = QStringLiteral("The file changed outside Gonzo. Your edits have not overwritten it.");
+            out.error = QCoreApplication::translate(
+                "DocumentStore", "The file changed outside Gonzo. Your edits have not overwritten it.");
             return out;
         }
     }
@@ -198,11 +204,11 @@ WriteFileResult DocumentStore::writeFile(const QString &path, const QByteArray &
     QSaveFile file(resolved);
     file.setDirectWriteFallback(false);
     if (!file.open(QIODevice::WriteOnly)) {
-        out.error = QStringLiteral("Could not save file: %1").arg(file.errorString());
+        out.error = QCoreApplication::translate("DocumentStore", "Could not save file: %1").arg(file.errorString());
         return out;
     }
     if (file.write(utf8Bytes) != utf8Bytes.size() || !file.commit()) {
-        out.error = QStringLiteral("Could not save file: %1").arg(file.errorString());
+        out.error = QCoreApplication::translate("DocumentStore", "Could not save file: %1").arg(file.errorString());
         return out;
     }
 
@@ -236,24 +242,33 @@ QString DocumentStore::recentsPath() const {
 bool DocumentStore::ensureDraftLock() {
     if (m_draftLock && m_draftLock->isLocked())
         return true;
-    QDir().mkpath(recoveryDir());
+    const QString recDir = recoveryDir();
+    QDir().mkpath(recDir);
+    ::chmod(QFile::encodeName(recDir).constData(), 0700);
     if (m_draftId.isEmpty())
         m_draftId = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    m_draftLock = std::make_unique<QLockFile>(recoveryDir() + QLatin1Char('/') + m_draftId + QStringLiteral(".lock"));
+    m_draftLock = std::make_unique<QLockFile>(recDir + QLatin1Char('/') + m_draftId + QStringLiteral(".lock"));
     m_draftLock->setStaleLockTime(0);
     return m_draftLock->tryLock(0);
 }
 
-bool DocumentStore::writeRecoveryDraft(const QString &originalPath, const QString &text,
-                                       const QByteArray &recordedBaseline) {
+QString DocumentStore::prepareRecoveryBasePath() {
     if (!ensureDraftLock())
+        return {};
+    return recoveryDir() + QLatin1Char('/') + m_draftId;
+}
+
+bool DocumentStore::writeRecoveryFiles(const QString &basePath, const QString &originalPath,
+                                       const QString &text, const QByteArray &recordedBaseline) {
+    if (basePath.isEmpty())
         return false;
 
-    const QString base = recoveryDir() + QLatin1Char('/') + m_draftId;
-    QSaveFile draftFile(base + QStringLiteral(".md"));
+    const QString draftPath = basePath + QStringLiteral(".md");
+    QSaveFile draftFile(draftPath);
     const QByteArray utf8 = text.toUtf8();
     if (!draftFile.open(QIODevice::WriteOnly) || draftFile.write(utf8) != utf8.size() || !draftFile.commit())
         return false;
+    ::chmod(QFile::encodeName(draftPath).constData(), 0600);
 
     QJsonObject meta;
     meta.insert(QStringLiteral("originalPath"), originalPath);
@@ -261,11 +276,18 @@ bool DocumentStore::writeRecoveryDraft(const QString &originalPath, const QStrin
         meta.insert(QStringLiteral("baselineSha256"), QString::fromLatin1(recordedBaseline.toHex()));
     meta.insert(QStringLiteral("updatedAt"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
 
-    QSaveFile metaFile(base + QStringLiteral(".json"));
+    const QString metaPath = basePath + QStringLiteral(".json");
+    QSaveFile metaFile(metaPath);
     const QByteArray json = QJsonDocument(meta).toJson(QJsonDocument::Compact);
     if (!metaFile.open(QIODevice::WriteOnly) || metaFile.write(json) != json.size() || !metaFile.commit())
         return false;
+    ::chmod(QFile::encodeName(metaPath).constData(), 0600);
     return true;
+}
+
+bool DocumentStore::writeRecoveryDraft(const QString &originalPath, const QString &text,
+                                       const QByteArray &recordedBaseline) {
+    return writeRecoveryFiles(prepareRecoveryBasePath(), originalPath, text, recordedBaseline);
 }
 
 void DocumentStore::clearRecoveryDraft() {

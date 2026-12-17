@@ -9,22 +9,18 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
-#include <QFile>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QGuiApplication>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QMetaObject>
 #include <QProcess>
 #include <QQuickTextDocument>
-#include <QSaveFile>
+#include <QStringView>
 #include <QTextBlock>
 #include <QTextBlockFormat>
 #include <QTextCursor>
 #include <QTextDocument>
-#include <QThreadPool>
 #include <algorithm>
 #include <cmath>
 
@@ -33,7 +29,40 @@ constexpr int kAutoSaveDelayMs = 10000;
 constexpr int kAutoSaveMaxWaitMs = 30000;
 constexpr int kRecoveryDelayMs = 2000;
 constexpr int kRecoveryMaxWaitMs = 10000;
-constexpr int kSettingsSaveDelayMs = 300;
+
+// Exact UTF-8 byte length of a UTF-16 slice without allocating a QByteArray.
+qint64 utf8ByteLength(QStringView view) {
+    const QChar *data = view.constData();
+    const qsizetype len = view.size();
+    qint64 bytes = 0;
+    for (qsizetype i = 0; i < len; ++i) {
+        const ushort c = data[i].unicode();
+        if (c < 0x80) {
+            bytes += 1;
+        } else if (c < 0x800) {
+            bytes += 2;
+        } else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len) {
+            const ushort low = data[i + 1].unicode();
+            if (low >= 0xDC00 && low <= 0xDFFF) {
+                bytes += 4;
+                ++i;
+            } else {
+                bytes += 3;
+            }
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+
+QByteArray serializeUtf8(const QString &text, bool usesCrlf) {
+    if (!usesCrlf)
+        return text.toUtf8();
+    QString out = text;
+    out.replace(QLatin1Char('\n'), QStringLiteral("\r\n"));
+    return out.toUtf8();
+}
 
 // Extract text from QTextDocument without toPlainText()'s NBSP->space rewrite.
 QString rawDocumentText(const QTextDocument *doc) {
@@ -48,34 +77,33 @@ QString rawDocumentText(const QTextDocument *doc) {
 
 Backend::Backend(Theme *theme, FilePicker *filePicker, Printer *printer,
                  const QString &stateDirectory, const QString &configDirectory,
-                 const QStringList &spellSearchDirs, QObject *parent)
+                 const QStringList &spellSearchDirs, const QString &initialLanguage,
+                 QObject *parent)
     : QObject(parent),
       m_theme(theme),
       m_filePicker(filePicker),
       m_printer(printer),
       m_store(stateDirectory),
-      m_configDir(configDirectory.isEmpty()
-                      ? (qEnvironmentVariableIsEmpty("XDG_CONFIG_HOME")
-                             ? QDir::homePath() + QStringLiteral("/.config/gonzo-writer")
-                             : qEnvironmentVariable("XDG_CONFIG_HOME") + QStringLiteral("/gonzo-writer"))
-                      : configDirectory),
-      m_spellChecker(std::make_unique<SpellChecker>(QString(), spellSearchDirs)),
+      m_settings(configDirectory),
+      m_spellChecker(std::make_unique<SpellChecker>(initialLanguage, spellSearchDirs)),
       m_statusText(tr("Markdown")) {
     const QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     m_fontFamily = fixed.family().isEmpty() ? QStringLiteral("monospace") : fixed.family();
 
-    loadSettings();
+    const AppSettings loaded = m_settings.load(kDefaultFontSize, kMinFontSize, kMaxFontSize);
+    m_fontSize = loaded.fontSize;
+    m_spellCheckEnabled = loaded.spellCheckEnabled;
+    updateColumnWidth();
     m_recentFiles = m_store.recentFiles();
+
+    // Serialize background autosave and disk-watch I/O on a single worker thread.
+    m_ioPool.setMaxThreadCount(1);
 
     m_autoSaveTimer.setSingleShot(true);
     connect(&m_autoSaveTimer, &QTimer::timeout, this, &Backend::handleAutoSaveTimer);
 
     m_recoveryTimer.setSingleShot(true);
     connect(&m_recoveryTimer, &QTimer::timeout, this, &Backend::handleRecoveryTimer);
-
-    m_settingsSaveTimer.setSingleShot(true);
-    m_settingsSaveTimer.setInterval(kSettingsSaveDelayMs);
-    connect(&m_settingsSaveTimer, &QTimer::timeout, this, [this] { saveSettingsNow(); });
 
     m_fileCheckTimer.setSingleShot(true);
     m_fileCheckTimer.setInterval(120);
@@ -101,12 +129,21 @@ Backend::Backend(Theme *theme, FilePicker *filePicker, Printer *printer,
 }
 
 Backend::~Backend() {
-    if (m_settingsSaveTimer.isActive()) {
-        m_settingsSaveTimer.stop();
-        saveSettingsNow();
-    }
+    m_alive->store(false);
+    m_ioPool.waitForDone();
+    m_settings.flush();
     if (!m_modified)
         m_store.clearRecoveryDraft();
+}
+
+QString Backend::unsavedPromptText() const {
+    if (m_pendingAction == PendingAction::OpenDialog || m_pendingAction == PendingAction::OpenPath)
+        return tr("Save changes to %1 before opening another document?").arg(fileName());
+    return tr("Save changes to %1 before closing?").arg(fileName());
+}
+
+void Backend::waitForBackgroundIo() {
+    m_ioPool.waitForDone();
 }
 
 QString Backend::fileName() const {
@@ -120,12 +157,24 @@ QString Backend::displayTitle() const {
     return prefix + fileName() + QStringLiteral(" — Gonzo");
 }
 
-qreal Backend::columnWidth() const {
+void Backend::updateColumnWidth() {
     // Match gonzo-mac's ~65-character centered writing column.
     const QFontMetricsF fm(baseFont());
     const qreal charWidth = fm.horizontalAdvance(QLatin1Char('M'));
     const qreal measured = charWidth > 0.0 ? charWidth * 65.0 : m_fontSize * 0.6 * 65.0;
-    return std::round(measured);
+    m_columnWidth = std::round(measured);
+}
+
+void Backend::emitMetricsSignals() {
+    const int words = m_metrics.wordCount();
+    if (words != m_lastWordCount) {
+        m_lastWordCount = words;
+        emit wordCountChanged();
+    }
+    if (m_utf8Bytes != m_lastUtf8Bytes) {
+        m_lastUtf8Bytes = m_utf8Bytes;
+        emit utf8BytesChanged();
+    }
 }
 
 QString Backend::documentText() const {
@@ -182,10 +231,12 @@ void Backend::attachQTextDocument(QTextDocument *doc) {
     }
 }
 
-void Backend::loadTextIntoDocument(const QString &text) {
+void Backend::loadTextIntoDocument(const QString &text, qint64 knownUtf8Bytes) {
     m_cachedText = EditorCommands::normalize(text);
     m_metrics.reset(m_cachedText);
-    m_utf8Bytes = m_cachedText.toUtf8().size();
+    m_utf8Bytes = (knownUtf8Bytes >= 0 && m_cachedText.size() == text.size())
+        ? knownUtf8Bytes
+        : utf8ByteLength(m_cachedText);
 
     if (m_document) {
         m_loading = true;
@@ -207,9 +258,9 @@ void Backend::loadTextIntoDocument(const QString &text) {
         m_loading = false;
     }
 
-    if (!m_searchQuery.isEmpty())
+    if (m_search.isActive())
         refreshSearchMatches(0);
-    emit wordCountChanged();
+    emitMetricsSignals();
 }
 
 void Backend::applyBlockMargins() {
@@ -232,6 +283,7 @@ void Backend::applyBlockMargins() {
 }
 
 void Backend::applyZoomFont() {
+    updateColumnWidth();
     if (!m_document)
         return;
     // Proportional line height and bottom margin do not depend on font size,
@@ -261,8 +313,13 @@ void Backend::scheduleDirtyTimers() {
 void Backend::handleContentsChange(int position, int charsRemoved, int charsAdded) {
     if (m_loading || !m_document)
         return;
-    if (charsRemoved == 0 && charsAdded == 0)
+    if (charsRemoved == 0 && charsAdded == 0) {
+        // Format-only changes (e.g. QSyntaxHighlighter) still emit contentsChanged()
+        // afterward; mark as handled so handleContentsChanged() does not treat them
+        // as a bulk text replacement.
+        m_handledContentsChange = true;
         return;
+    }
     m_handledContentsChange = true;
 
     QString inserted;
@@ -284,15 +341,44 @@ void Backend::handleContentsChange(int position, int charsRemoved, int charsAdde
         && position + charsRemoved <= m_cachedText.size()
         && m_cachedText.size() - charsRemoved + inserted.size() == docLen;
 
+    QString removedText;
     if (incrementalValid) {
-        const qint64 removedBytes = m_cachedText.mid(position, charsRemoved).toUtf8().size();
-        const qint64 addedBytes = inserted.toUtf8().size();
+        const qint64 removedBytes = charsRemoved > 0
+            ? utf8ByteLength(QStringView(m_cachedText).sliced(position, charsRemoved))
+            : 0;
+        const qint64 addedBytes = !inserted.isEmpty() ? utf8ByteLength(inserted) : 0;
+        if (m_utf8Bytes + addedBytes - removedBytes > DocumentStore::kMaxFileBytes && charsRemoved > 0)
+            removedText = m_cachedText.mid(position, charsRemoved);
         m_cachedText.replace(position, charsRemoved, inserted);
         m_utf8Bytes += addedBytes - removedBytes;
         m_metrics.applyEdit(m_cachedText, position, charsRemoved, static_cast<int>(inserted.size()));
     } else {
-        m_cachedText = rawDocumentText(m_document);
-        m_utf8Bytes = m_cachedText.toUtf8().size();
+        const QString prevText = m_cachedText;
+        const QString nextText = rawDocumentText(m_document);
+        const qint64 nextBytes = utf8ByteLength(nextText);
+        if (nextBytes > DocumentStore::kMaxFileBytes && !m_revertingOversized) {
+            m_revertingOversized = true;
+            setStatus(tr("This document exceeds Gonzo's 16 MB limit."), true);
+            QMetaObject::invokeMethod(this, [this, prevText] {
+                if (m_document) {
+                    m_loading = true;
+                    if (m_highlighter)
+                        m_highlighter->setDocument(nullptr);
+                    const bool undoEnabled = m_document->isUndoRedoEnabled();
+                    m_document->setUndoRedoEnabled(false);
+                    m_document->setPlainText(prevText);
+                    applyBlockMargins();
+                    m_document->setUndoRedoEnabled(undoEnabled);
+                    if (m_highlighter)
+                        m_highlighter->setDocument(m_document);
+                    m_loading = false;
+                }
+                m_revertingOversized = false;
+            }, Qt::QueuedConnection);
+            return;
+        }
+        m_cachedText = nextText;
+        m_utf8Bytes = nextBytes;
         m_metrics.reset(m_cachedText);
     }
 
@@ -301,43 +387,62 @@ void Backend::handleContentsChange(int position, int charsRemoved, int charsAdde
         setStatus(tr("This document exceeds Gonzo's 16 MB limit."), true);
         const int removePos = position;
         const int removeLen = static_cast<int>(inserted.size());
-        // Remove only the offending insertion instead of undo(), which would
-        // wipe an entire coalesced typing run.
-        QMetaObject::invokeMethod(this, [this, removePos, removeLen] {
-            if (m_document && removeLen > 0) {
+        // Revert only the offending edit (restoring any replaced selection)
+        // instead of undo(), which would wipe an entire coalesced typing run.
+        QMetaObject::invokeMethod(this, [this, removePos, removeLen, removedText] {
+            if (m_document) {
                 const int maxPos = std::max(0, m_document->characterCount() - 1);
                 const int s = std::clamp(removePos, 0, maxPos);
                 const int e = std::clamp(removePos + removeLen, s, maxPos);
-                if (e > s) {
-                    QTextCursor cursor(m_document);
-                    cursor.setPosition(s);
-                    cursor.setPosition(e, QTextCursor::KeepAnchor);
-                    cursor.removeSelectedText();
-                }
+                QTextCursor cursor(m_document);
+                cursor.beginEditBlock();
+                cursor.setPosition(s);
+                cursor.setPosition(e, QTextCursor::KeepAnchor);
+                cursor.insertText(removedText);
+                cursor.endEditBlock();
             }
             m_revertingOversized = false;
         }, Qt::QueuedConnection);
         return;
     }
 
+    if (m_revertingOversized) {
+        // Keep cached metrics and search aligned with the reverted text without
+        // clearing the 16 MB error status or marking an unmodified document dirty.
+        emitMetricsSignals();
+        if (m_search.isActive() && !m_batchReplacing) {
+            if (incrementalValid) {
+                m_search.updateForEdit(m_cachedText, position, charsRemoved, static_cast<int>(inserted.size()));
+                syncSearchHighlight();
+                emit searchChanged();
+            } else {
+                refreshSearchMatches(position, true);
+            }
+        }
+        return;
+    }
+
     ++m_editRevision;
-    emit wordCountChanged();
+    emitMetricsSignals();
     setModified(true);
     if (!m_conflictPending)
         setStatus(tr("Markdown"));
 
     scheduleDirtyTimers();
 
-    if (!m_searchQuery.isEmpty()) {
-        if (incrementalValid)
-            updateSearchMatchesForEdit(position, charsRemoved, static_cast<int>(inserted.size()));
-        else
+    if (m_search.isActive() && !m_batchReplacing) {
+        if (incrementalValid) {
+            m_search.updateForEdit(m_cachedText, position, charsRemoved, static_cast<int>(inserted.size()));
+            syncSearchHighlight();
+            emit searchChanged();
+        } else {
             refreshSearchMatches(position, true);
+        }
     }
 }
 
 void Backend::handleContentsChanged() {
-    if (m_loading || !m_document)
+    if (m_loading || m_revertingOversized || !m_document)
         return;
     const int docLen = std::max(0, m_document->characterCount() - 1);
     if (m_handledContentsChange && m_cachedText.size() == docLen) {
@@ -348,16 +453,42 @@ void Backend::handleContentsChanged() {
 
     // Fallback for bulk QTextDocument operations like setPlainText()/clear()
     // that emit contentsChanged() without contentsChange(pos, removed, added).
-    m_cachedText = rawDocumentText(m_document);
-    m_utf8Bytes = m_cachedText.toUtf8().size();
+    const QString nextText = rawDocumentText(m_document);
+    if (nextText == m_cachedText)
+        return;
+    const qint64 nextBytes = utf8ByteLength(nextText);
+    if (nextBytes > DocumentStore::kMaxFileBytes) {
+        const QString prevText = m_cachedText;
+        m_revertingOversized = true;
+        setStatus(tr("This document exceeds Gonzo's 16 MB limit."), true);
+        QMetaObject::invokeMethod(this, [this, prevText] {
+            if (m_document) {
+                m_loading = true;
+                if (m_highlighter)
+                    m_highlighter->setDocument(nullptr);
+                const bool undoEnabled = m_document->isUndoRedoEnabled();
+                m_document->setUndoRedoEnabled(false);
+                m_document->setPlainText(prevText);
+                applyBlockMargins();
+                m_document->setUndoRedoEnabled(undoEnabled);
+                if (m_highlighter)
+                    m_highlighter->setDocument(m_document);
+                m_loading = false;
+            }
+            m_revertingOversized = false;
+        }, Qt::QueuedConnection);
+        return;
+    }
+    m_cachedText = nextText;
+    m_utf8Bytes = nextBytes;
     m_metrics.reset(m_cachedText);
     ++m_editRevision;
-    emit wordCountChanged();
+    emitMetricsSignals();
     setModified(true);
     if (!m_conflictPending)
         setStatus(tr("Markdown"));
     scheduleDirtyTimers();
-    if (!m_searchQuery.isEmpty())
+    if (m_search.isActive() && !m_batchReplacing)
         refreshSearchMatches(0, false);
 }
 
@@ -392,10 +523,15 @@ void Backend::newWindow() {
         setStatus(tr("Could not open a new window."), true);
 }
 
+void Backend::setPendingAction(PendingAction action, const QString &openPath) {
+    m_pendingAction = action;
+    m_pendingOpenPath = openPath;
+    emit pendingActionChanged();
+}
+
 void Backend::openDialog() {
     if (m_modified) {
-        m_pendingAction = PendingAction::OpenDialog;
-        m_pendingOpenPath.clear();
+        setPendingAction(PendingAction::OpenDialog);
         emit unsavedChangesRequested();
         return;
     }
@@ -413,8 +549,7 @@ void Backend::openDialogNow() {
 
 bool Backend::openFile(const QString &path, bool force) {
     if (m_modified && !force) {
-        m_pendingAction = PendingAction::OpenPath;
-        m_pendingOpenPath = path;
+        setPendingAction(PendingAction::OpenPath, path);
         emit unsavedChangesRequested();
         return false;
     }
@@ -430,6 +565,7 @@ bool Backend::openFileNow(const QString &path) {
 
     unwatchCurrentFile();
     ++m_ioGeneration;
+    m_ioPool.waitForDone();
     m_autoSaveTimer.stop();
     m_recoveryTimer.stop();
     m_autoSaveFirstDirty.invalidate();
@@ -445,7 +581,7 @@ bool Backend::openFileNow(const QString &path) {
     m_autoSaveSuspended = false;
     recordFileStat(m_filePath);
 
-    loadTextIntoDocument(res.text);
+    loadTextIntoDocument(res.text, res.utf8Bytes);
     setModified(false);
     setStatus(tr("Markdown"));
 
@@ -456,6 +592,7 @@ bool Backend::openFileNow(const QString &path) {
     emit conflictChanged();
     emit recentFilesChanged();
     emit documentChanged();
+    emit pendingActionChanged();
     emit selectionRequested(0, 0);
     return true;
 }
@@ -469,6 +606,14 @@ bool Backend::openOrStartFile(const QString &path) {
 
     unwatchCurrentFile();
     ++m_ioGeneration;
+    m_ioPool.waitForDone();
+    m_autoSaveTimer.stop();
+    m_recoveryTimer.stop();
+    m_autoSaveFirstDirty.invalidate();
+    m_recoveryFirstDirty.invalidate();
+    m_store.clearRecoveryDraft();
+    setPendingAction(PendingAction::None);
+
     m_filePath = DocumentStore::resolveTargetPath(path);
     m_usesCrlf = false;
     m_baselineSha256.clear();
@@ -478,7 +623,7 @@ bool Backend::openOrStartFile(const QString &path) {
     m_knownFileMtimeMs = -1;
     m_conflictPending = false;
     m_autoSaveSuspended = false;
-    loadTextIntoDocument(QString());
+    loadTextIntoDocument(QString(), 0);
     setModified(false);
     setStatus(tr("Markdown"));
     emit conflictChanged();
@@ -487,11 +632,7 @@ bool Backend::openOrStartFile(const QString &path) {
 }
 
 QByteArray Backend::serializedBytes() const {
-    if (!m_usesCrlf)
-        return m_cachedText.toUtf8();
-    QString out = m_cachedText;
-    out.replace(QLatin1Char('\n'), QStringLiteral("\r\n"));
-    return out.toUtf8();
+    return serializeUtf8(m_cachedText, m_usesCrlf);
 }
 
 void Backend::recordFileStat(const QString &path) {
@@ -530,6 +671,8 @@ bool Backend::saveToPath(const QString &path, bool isSaveAs) {
 
     unwatchCurrentFile();
     ++m_ioGeneration;
+    // Wait for any in-flight background autosave so it cannot overwrite this save.
+    m_ioPool.waitForDone();
     const WriteFileResult res = DocumentStore::writeFile(
         path, utf8, checkConflict ? m_baselineSha256 : QByteArray(), checkConflict);
 
@@ -604,20 +747,19 @@ void Backend::printDocument() {
 
 void Backend::requestClose() {
     if (!m_modified) {
+        m_ioPool.waitForDone();
         m_store.clearRecoveryDraft();
         emit closeApproved();
         return;
     }
-    m_pendingAction = PendingAction::Close;
-    m_pendingOpenPath.clear();
+    setPendingAction(PendingAction::Close);
     emit unsavedChangesRequested();
 }
 
 void Backend::executePendingAction() {
     const PendingAction action = m_pendingAction;
     const QString openPath = m_pendingOpenPath;
-    m_pendingAction = PendingAction::None;
-    m_pendingOpenPath.clear();
+    setPendingAction(PendingAction::None);
 
     switch (action) {
     case PendingAction::Close:
@@ -641,6 +783,7 @@ void Backend::confirmDiscardAndProceed() {
     m_recoveryTimer.stop();
     m_autoSaveFirstDirty.invalidate();
     m_recoveryFirstDirty.invalidate();
+    m_ioPool.waitForDone();
     m_store.clearRecoveryDraft();
     setModified(false);
     executePendingAction();
@@ -656,16 +799,17 @@ void Backend::confirmSaveAndProceed() {
 }
 
 void Backend::cancelPendingAction() {
-    m_pendingAction = PendingAction::None;
-    m_pendingOpenPath.clear();
+    setPendingAction(PendingAction::None);
     m_resumePendingAfterSave = false;
 }
 
 bool Backend::checkSizeDelta(int removeStart, int removeLen, const QString &replacement) {
     const int safeStart = std::clamp(removeStart, 0, static_cast<int>(m_cachedText.size()));
     const int safeLen = std::clamp(removeLen, 0, static_cast<int>(m_cachedText.size()) - safeStart);
-    const qint64 removedBytes = m_cachedText.mid(safeStart, safeLen).toUtf8().size();
-    const qint64 addedBytes = replacement.toUtf8().size();
+    const qint64 removedBytes = safeLen > 0
+        ? utf8ByteLength(QStringView(m_cachedText).sliced(safeStart, safeLen))
+        : 0;
+    const qint64 addedBytes = utf8ByteLength(replacement);
     if (m_utf8Bytes - removedBytes + addedBytes > DocumentStore::kMaxFileBytes) {
         setStatus(tr("This document exceeds Gonzo's 16 MB limit."), true);
         return false;
@@ -802,133 +946,40 @@ void Backend::resetTextSize() {
     emit typographyChanged();
 }
 
-void Backend::updateSearchMatchesForEdit(int position, int charsRemoved, int charsAdded) {
-    const int qLen = static_cast<int>(m_searchQuery.size());
-    if (qLen <= 0)
-        return;
-
-    const int delta = charsAdded - charsRemoved;
-    const int oldDirtyStart = std::max(0, position - qLen + 1);
-    const int oldDirtyEnd = position + charsRemoved + qLen;
-
-    QList<int> updated;
-    updated.reserve(m_searchMatches.size() + 4);
-    for (const int m : m_searchMatches) {
-        if (m < oldDirtyStart)
-            updated.append(m);
-        else if (m >= oldDirtyEnd)
-            updated.append(m + delta);
-    }
-
-    const int newWinStart = std::max(0, position - qLen + 1);
-    const int newWinEnd = std::min(static_cast<int>(m_cachedText.size()), position + charsAdded + qLen);
-    const QString window = m_cachedText.mid(newWinStart, newWinEnd - newWinStart);
-    qsizetype idx = 0;
-    while ((idx = window.indexOf(m_searchQuery, idx, Qt::CaseInsensitive)) >= 0) {
-        const int globalPos = newWinStart + static_cast<int>(idx);
-        // Only insert matches whose start falls inside the dirty zone to avoid duplicates.
-        if (globalPos >= oldDirtyStart && globalPos < position + charsAdded + qLen)
-            updated.append(globalPos);
-        idx += std::max(1, qLen);
-    }
-
-    std::sort(updated.begin(), updated.end());
-    updated.erase(std::unique(updated.begin(), updated.end()), updated.end());
-    m_searchMatches = std::move(updated);
-
-    if (m_searchMatches.isEmpty()) {
-        m_currentSearchIndex = -1;
-    } else if (m_currentSearchIndex < 0 || m_currentSearchIndex >= m_searchMatches.size()) {
-        m_currentSearchIndex = 0;
-    }
-
-    if (m_highlighter) {
-        const int curStart = (m_currentSearchIndex >= 0 && m_currentSearchIndex < m_searchMatches.size())
-            ? m_searchMatches.at(m_currentSearchIndex)
-            : -1;
-        m_highlighter->setSearch(m_searchQuery, curStart);
-    }
-    emit searchChanged();
+void Backend::syncSearchHighlight() {
+    if (m_highlighter)
+        m_highlighter->setSearch(m_search.query(), m_search.currentMatchStart());
 }
 
 void Backend::refreshSearchMatches(int anchorPos, bool keepIndex) {
-    m_searchMatches.clear();
-    if (!m_searchQuery.isEmpty()) {
-        const int qLen = static_cast<int>(m_searchQuery.size());
-        qsizetype idx = 0;
-        while ((idx = m_cachedText.indexOf(m_searchQuery, idx, Qt::CaseInsensitive)) >= 0) {
-            m_searchMatches.append(static_cast<int>(idx));
-            idx += std::max(1, qLen);
-        }
-    }
-
-    if (m_searchMatches.isEmpty()) {
-        m_currentSearchIndex = -1;
-    } else if (keepIndex && m_currentSearchIndex >= 0 && m_currentSearchIndex < m_searchMatches.size()) {
-        // Keep current index if still valid.
-    } else {
-        m_currentSearchIndex = 0;
-        for (int i = 0; i < m_searchMatches.size(); ++i) {
-            if (m_searchMatches.at(i) >= anchorPos) {
-                m_currentSearchIndex = i;
-                break;
-            }
-        }
-    }
-
-    if (m_highlighter) {
-        const int curStart = (m_currentSearchIndex >= 0 && m_currentSearchIndex < m_searchMatches.size())
-            ? m_searchMatches.at(m_currentSearchIndex)
-            : -1;
-        m_highlighter->setSearch(m_searchQuery, curStart);
-    }
+    m_search.refresh(m_cachedText, anchorPos, keepIndex);
+    syncSearchHighlight();
     emit searchChanged();
 }
 
-QVariantMap Backend::currentMatchMap() const {
-    if (m_currentSearchIndex < 0 || m_currentSearchIndex >= m_searchMatches.size())
-        return {{QStringLiteral("found"), false}};
-    return {
-        {QStringLiteral("found"), true},
-        {QStringLiteral("start"), m_searchMatches.at(m_currentSearchIndex)},
-        {QStringLiteral("length"), static_cast<int>(m_searchQuery.size())},
-        {QStringLiteral("index"), m_currentSearchIndex},
-        {QStringLiteral("count"), static_cast<int>(m_searchMatches.size())}
-    };
-}
-
 QVariantMap Backend::setSearchQuery(const QString &query, int fromPos) {
-    m_searchQuery = query;
-    refreshSearchMatches(fromPos, false);
-    return currentMatchMap();
+    m_search.setQuery(query, m_cachedText, fromPos);
+    syncSearchHighlight();
+    emit searchChanged();
+    return m_search.currentMatchMap();
 }
 
 QVariantMap Backend::findNext(int fromPos) {
-    if (m_searchMatches.isEmpty())
-        return currentMatchMap();
-    if (fromPos >= 0 && m_currentSearchIndex < 0) {
-        refreshSearchMatches(fromPos, false);
-    } else {
-        m_currentSearchIndex = (m_currentSearchIndex + 1) % m_searchMatches.size();
-        if (m_highlighter)
-            m_highlighter->setSearch(m_searchQuery, m_searchMatches.at(m_currentSearchIndex));
-        emit searchChanged();
-    }
-    return currentMatchMap();
+    if (m_search.matchCount() == 0)
+        return m_search.currentMatchMap();
+    m_search.stepNext(m_cachedText, fromPos);
+    syncSearchHighlight();
+    emit searchChanged();
+    return m_search.currentMatchMap();
 }
 
 QVariantMap Backend::findPrevious(int fromPos) {
-    if (m_searchMatches.isEmpty())
-        return currentMatchMap();
-    if (fromPos >= 0 && m_currentSearchIndex < 0) {
-        refreshSearchMatches(fromPos, false);
-    } else {
-        m_currentSearchIndex = (m_currentSearchIndex - 1 + m_searchMatches.size()) % m_searchMatches.size();
-        if (m_highlighter)
-            m_highlighter->setSearch(m_searchQuery, m_searchMatches.at(m_currentSearchIndex));
-        emit searchChanged();
-    }
-    return currentMatchMap();
+    if (m_search.matchCount() == 0)
+        return m_search.currentMatchMap();
+    m_search.stepPrevious(m_cachedText, fromPos);
+    syncSearchHighlight();
+    emit searchChanged();
+    return m_search.currentMatchMap();
 }
 
 QString Backend::selectionForFind(int selStart, int selEnd) const {
@@ -936,41 +987,54 @@ QString Backend::selectionForFind(int selStart, int selEnd) const {
     const int e = std::clamp(std::max(selStart, selEnd), s, static_cast<int>(m_cachedText.size()));
     if (e <= s)
         return {};
-    return m_cachedText.mid(s, std::min(e - s, 512));
+    QString selected = m_cachedText.mid(s, std::min(e - s, 512));
+    // Keep Find single-line so block-local highlighter matches match counts.
+    if (const qsizetype nl = selected.indexOf(QLatin1Char('\n')); nl >= 0)
+        selected.truncate(nl);
+    return selected;
 }
 
 QVariantMap Backend::replaceCurrent(const QString &replacement) {
-    if (!m_document || m_currentSearchIndex < 0 || m_currentSearchIndex >= m_searchMatches.size())
-        return currentMatchMap();
-    const int start = m_searchMatches.at(m_currentSearchIndex);
-    const int len = static_cast<int>(m_searchQuery.size());
+    const int start = m_search.currentMatchStart();
+    if (!m_document || start < 0)
+        return m_search.currentMatchMap();
+    const int len = static_cast<int>(m_search.query().size());
     if (!checkSizeDelta(start, len, replacement))
-        return currentMatchMap();
+        return m_search.currentMatchMap();
 
+    m_batchReplacing = true;
     QTextCursor cursor(m_document);
     cursor.beginEditBlock();
     cursor.setPosition(start);
     cursor.setPosition(start + len, QTextCursor::KeepAnchor);
     cursor.insertText(replacement);
     cursor.endEditBlock();
+    m_batchReplacing = false;
 
     refreshSearchMatches(start + static_cast<int>(replacement.size()), false);
-    return currentMatchMap();
+    return m_search.currentMatchMap();
 }
 
 int Backend::replaceAll(const QString &replacement) {
-    if (!m_document || m_searchMatches.isEmpty())
+    if (!m_document || m_search.matchCount() == 0)
         return 0;
-    const int qLen = static_cast<int>(m_searchQuery.size());
-    const int count = static_cast<int>(m_searchMatches.size());
-    const qint64 qBytes = m_searchQuery.toUtf8().size();
-    const qint64 rBytes = replacement.toUtf8().size();
-    if (m_utf8Bytes + static_cast<qint64>(count) * (rBytes - qBytes) > DocumentStore::kMaxFileBytes) {
+    const int qLen = static_cast<int>(m_search.query().size());
+    const QList<int> matches = m_search.matches();
+    const int count = static_cast<int>(matches.size());
+
+    // Compute exact UTF-8 byte delta for the actual matched substrings (handling
+    // case-insensitive matches whose byte length can differ from query's).
+    qint64 removedBytes = 0;
+    const QStringView cachedView(m_cachedText);
+    for (const int pos : matches)
+        removedBytes += utf8ByteLength(cachedView.sliced(pos, qLen));
+    const qint64 addedBytes = static_cast<qint64>(count) * utf8ByteLength(replacement);
+    if (m_utf8Bytes - removedBytes + addedBytes > DocumentStore::kMaxFileBytes) {
         setStatus(tr("This document exceeds Gonzo's 16 MB limit."), true);
         return 0;
     }
 
-    const QList<int> matches = m_searchMatches;
+    m_batchReplacing = true;
     QTextCursor cursor(m_document);
     cursor.beginEditBlock();
     for (int i = matches.size() - 1; i >= 0; --i) {
@@ -979,17 +1043,17 @@ int Backend::replaceAll(const QString &replacement) {
         cursor.insertText(replacement);
     }
     cursor.endEditBlock();
+    m_batchReplacing = false;
 
     refreshSearchMatches(0, false);
     return count;
 }
 
 void Backend::clearSearch() {
-    m_searchQuery.clear();
-    m_searchMatches.clear();
-    m_currentSearchIndex = -1;
+    const QList<int> prevMatches = m_search.matches();
+    m_search.clear();
     if (m_highlighter)
-        m_highlighter->setSearch(QString(), -1);
+        m_highlighter->clearSearchMatches(prevMatches);
     emit searchChanged();
 }
 
@@ -1058,6 +1122,7 @@ bool Backend::tryRecoverDraft() {
 
     unwatchCurrentFile();
     ++m_ioGeneration;
+    m_ioPool.waitForDone();
     m_filePath = draft->originalPath;
     m_usesCrlf = draft->text.contains(QStringLiteral("\r\n"));
     m_recordedBaseline = draft->recordedBaseline;
@@ -1093,6 +1158,7 @@ void Backend::retranslate() {
     if (!m_statusIsError && !m_conflictPending)
         setStatus(tr("Markdown"));
     emit documentChanged();
+    emit pendingActionChanged();
 }
 
 void Backend::handleAutoSaveTimer() {
@@ -1100,23 +1166,28 @@ void Backend::handleAutoSaveTimer() {
     if (m_filePath.isEmpty() || !m_modified || m_autoSaveSuspended || m_conflictPending)
         return;
 
-    // Snapshot immutable state on the UI thread, then hash and write atomically
-    // on a worker thread so large autosaves never block typing.
+    // Snapshot implicitly-shared QString on the UI thread (O(1) refcount copy),
+    // then encode UTF-8/CRLF, hash, and write atomically on the serial I/O worker.
     const QString targetPath = m_filePath;
-    const QByteArray bytes = serializedBytes();
+    const QString textSnapshot = m_cachedText;
+    const bool usesCrlf = m_usesCrlf;
     const QByteArray baseline = m_hasConflictBaseline ? m_baselineSha256 : QByteArray();
     const bool checkConflict = m_hasConflictBaseline;
     const uint64_t ioGen = ++m_ioGeneration;
     const uint64_t editRev = m_editRevision;
-    QPointer<Backend> self(this);
+    const auto alive = m_alive;
+    Backend *self = this;
 
     unwatchCurrentFile();
-    QThreadPool::globalInstance()->start([self, targetPath, bytes, baseline, checkConflict, ioGen, editRev] {
-        const WriteFileResult res = DocumentStore::writeFile(targetPath, bytes, baseline, checkConflict);
-        if (!self)
+    m_ioPool.start([self, alive, targetPath, textSnapshot, usesCrlf, baseline, checkConflict, ioGen, editRev] {
+        if (!alive->load())
             return;
-        QMetaObject::invokeMethod(self, [self, res, ioGen, editRev] {
-            if (!self || self->m_ioGeneration != ioGen)
+        const QByteArray bytes = serializeUtf8(textSnapshot, usesCrlf);
+        const WriteFileResult res = DocumentStore::writeFile(targetPath, bytes, baseline, checkConflict);
+        if (!alive->load())
+            return;
+        QMetaObject::invokeMethod(self, [self, alive, res, ioGen, editRev] {
+            if (!alive->load() || self->m_ioGeneration != ioGen)
                 return;
             if (!res.ok) {
                 if (!self->m_filePath.isEmpty())
@@ -1144,6 +1215,7 @@ void Backend::handleAutoSaveTimer() {
             if (self->m_editRevision == editRev) {
                 self->m_recoveryTimer.stop();
                 self->m_recoveryFirstDirty.invalidate();
+                self->m_ioPool.waitForDone();
                 self->m_store.clearRecoveryDraft();
                 self->setModified(false);
                 self->setStatus(tr("Saved"));
@@ -1156,8 +1228,19 @@ void Backend::handleRecoveryTimer() {
     m_recoveryFirstDirty.invalidate();
     if (!m_modified)
         return;
-    m_store.writeRecoveryDraft(m_filePath, m_cachedText,
-                               !m_recordedBaseline.isEmpty() ? m_recordedBaseline : m_baselineSha256);
+    const QString basePath = m_store.prepareRecoveryBasePath();
+    if (basePath.isEmpty())
+        return;
+    // Snapshot implicitly-shared QString on UI thread; encode & fsync off-thread.
+    const QString originalPath = m_filePath;
+    const QString textSnapshot = m_cachedText;
+    const QByteArray baseline = !m_recordedBaseline.isEmpty() ? m_recordedBaseline : m_baselineSha256;
+    const auto alive = m_alive;
+    m_ioPool.start([alive, basePath, originalPath, textSnapshot, baseline] {
+        if (!alive->load())
+            return;
+        DocumentStore::writeRecoveryFiles(basePath, originalPath, textSnapshot, baseline);
+    });
 }
 
 void Backend::flushAutoSaveNow() {
@@ -1170,7 +1253,12 @@ void Backend::flushAutoSaveNow() {
 
 void Backend::flushRecoveryNow() {
     m_recoveryTimer.stop();
-    handleRecoveryTimer();
+    m_recoveryFirstDirty.invalidate();
+    if (!m_modified)
+        return;
+    m_ioPool.waitForDone();
+    m_store.writeRecoveryDraft(m_filePath, m_cachedText,
+                               !m_recordedBaseline.isEmpty() ? m_recordedBaseline : m_baselineSha256);
 }
 
 void Backend::watchCurrentFile() {
@@ -1207,15 +1295,18 @@ void Backend::handleWatchedFileChanged() {
     const QString path = m_filePath;
     const QByteArray baseline = m_baselineSha256;
     const uint64_t ioGen = m_ioGeneration;
-    QPointer<Backend> self(this);
+    const auto alive = m_alive;
+    Backend *self = this;
 
-    QThreadPool::globalInstance()->start([self, path, baseline, ioGen] {
+    m_ioPool.start([self, alive, path, baseline, ioGen] {
+        if (!alive->load())
+            return;
         bool deleted = false;
         const bool matches = DocumentStore::diskMatchesBaseline(path, baseline, &deleted);
-        if (!self || matches)
+        if (!alive->load() || matches)
             return;
-        QMetaObject::invokeMethod(self, [self, deleted, ioGen] {
-            if (!self || self->m_ioGeneration != ioGen || self->m_conflictPending)
+        QMetaObject::invokeMethod(self, [self, alive, deleted, ioGen] {
+            if (!alive->load() || self->m_ioGeneration != ioGen || self->m_conflictPending)
                 return;
             self->m_conflictPending = true;
             self->m_autoSaveSuspended = true;
@@ -1244,47 +1335,18 @@ void Backend::handlePickerSaveSelected(const QUrl &url) {
 void Backend::handlePickerCancelled(bool forSave) {
     if (forSave && m_resumePendingAfterSave) {
         m_resumePendingAfterSave = false;
-        m_pendingAction = PendingAction::None;
-        m_pendingOpenPath.clear();
+        setPendingAction(PendingAction::None);
     }
 }
 
 void Backend::handlePickerFailed(const QString &message, bool forSave) {
     if (forSave && m_resumePendingAfterSave) {
         m_resumePendingAfterSave = false;
-        m_pendingAction = PendingAction::None;
-        m_pendingOpenPath.clear();
+        setPendingAction(PendingAction::None);
     }
     setStatus(message, true);
 }
 
-QString Backend::settingsPath() const {
-    return m_configDir + QStringLiteral("/settings.json");
-}
-
-void Backend::loadSettings() {
-    QFile file(settingsPath());
-    if (!file.open(QIODevice::ReadOnly))
-        return;
-    const QJsonObject obj = QJsonDocument::fromJson(file.readAll()).object();
-    if (obj.contains(QStringLiteral("fontSize")))
-        m_fontSize = std::clamp(obj.value(QStringLiteral("fontSize")).toDouble(kDefaultFontSize),
-                                kMinFontSize, kMaxFontSize);
-    if (obj.contains(QStringLiteral("spellCheckEnabled")))
-        m_spellCheckEnabled = obj.value(QStringLiteral("spellCheckEnabled")).toBool(true);
-}
-
 void Backend::scheduleSaveSettings() {
-    m_settingsSaveTimer.start();
-}
-
-void Backend::saveSettingsNow() const {
-    QDir().mkpath(m_configDir);
-    QJsonObject obj;
-    obj.insert(QStringLiteral("fontSize"), m_fontSize);
-    obj.insert(QStringLiteral("spellCheckEnabled"), m_spellCheckEnabled);
-    QSaveFile file(settingsPath());
-    const QByteArray bytes = QJsonDocument(obj).toJson(QJsonDocument::Indented);
-    if (file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size())
-        file.commit();
+    m_settings.scheduleSave(AppSettings{m_fontSize, m_spellCheckEnabled});
 }

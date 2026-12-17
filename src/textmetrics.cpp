@@ -103,6 +103,15 @@ int TextMetrics::length() const {
     return m_root ? m_root->total.length : 0;
 }
 
+int TextMetrics::nodeCount() const {
+    auto count = [](const auto &self, const Node *node) -> int {
+        if (!node)
+            return 0;
+        return 1 + self(self, node->left.get()) + self(self, node->right.get());
+    };
+    return count(count, m_root.get());
+}
+
 void TextMetrics::reset(const QString &text) {
     m_root = build(text, 0, static_cast<int>(text.size()));
 }
@@ -170,13 +179,21 @@ TextMetrics::Summary TextMetrics::summarize(const QString &text, int start, int 
 }
 
 std::unique_ptr<TextMetrics::Node> TextMetrics::build(const QString &text, int start, int length) {
+    if (length <= 0)
+        return nullptr;
+    // Distribute evenly across ceil(length / kBlockSize) blocks so repeated
+    // edits at block edges (e.g. typing at position 0) never leave a trail of
+    // tiny 1-char fragment nodes.
+    const int numBlocks = (length + kBlockSize - 1) / kBlockSize;
     std::unique_ptr<Node> tree;
-    const int end = start + length;
     int cursor = start;
-    while (cursor < end) {
-        const int chunk = std::min(kBlockSize, end - cursor);
+    int remaining = length;
+    for (int i = 0; i < numBlocks; ++i) {
+        const int blocksLeft = numBlocks - i;
+        const int chunk = (remaining + blocksLeft - 1) / blocksLeft;
         tree = join(std::move(tree), makeNode(summarize(text, cursor, chunk)));
         cursor += chunk;
+        remaining -= chunk;
     }
     return tree;
 }

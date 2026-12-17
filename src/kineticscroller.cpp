@@ -66,8 +66,22 @@ void KineticScroller::attachFlickable(QObject *flickable, qreal stepPixels) {
     }
     attachWindow(nullptr);
     m_flickable = flickable;
+    m_contentYProp = QMetaProperty();
+    m_contentHeightProp = QMetaProperty();
+    m_heightProp = QMetaProperty();
     m_stepPixels = stepPixels > 0.0 ? stepPixels : 120.0;
     if (m_flickable) {
+        if (const QMetaObject *mo = m_flickable->metaObject()) {
+            const int cyIdx = mo->indexOfProperty("contentY");
+            if (cyIdx >= 0)
+                m_contentYProp = mo->property(cyIdx);
+            const int chIdx = mo->indexOfProperty("contentHeight");
+            if (chIdx >= 0)
+                m_contentHeightProp = mo->property(chIdx);
+            const int hIdx = mo->indexOfProperty("height");
+            if (hIdx >= 0)
+                m_heightProp = mo->property(hIdx);
+        }
         m_flickable->installEventFilter(this);
         if (auto *item = qobject_cast<QQuickItem *>(m_flickable)) {
             attachWindow(item->window());
@@ -146,7 +160,9 @@ void KineticScroller::finishTouchpadGesture(qreal currentY, qint64 nowMs) {
 void KineticScroller::handleIdleReleaseTimeout() {
     if (!m_touchpadActive || !m_flickable)
         return;
-    const qreal currentY = m_flickable->property("contentY").toReal();
+    const qreal currentY = m_contentYProp.isValid()
+        ? m_contentYProp.read(m_flickable).toReal()
+        : m_flickable->property("contentY").toReal();
     finishTouchpadGesture(currentY, m_clock.elapsed());
 }
 
@@ -167,7 +183,9 @@ bool KineticScroller::eventFilter(QObject *watched, QEvent *event) {
         if (m_touchpadActive && wheel->phase() == Qt::ScrollEnd && m_flickable) {
             if (m_debugScroll)
                 qWarning() << "[gonzo scroll] window caught ScrollEnd";
-            const qreal currentY = m_flickable->property("contentY").toReal();
+            const qreal currentY = m_contentYProp.isValid()
+                ? m_contentYProp.read(m_flickable).toReal()
+                : m_flickable->property("contentY").toReal();
             finishTouchpadGesture(currentY, m_clock.elapsed());
             emit scrolled();
         }
@@ -178,6 +196,7 @@ bool KineticScroller::eventFilter(QObject *watched, QEvent *event) {
         return QObject::eventFilter(watched, event);
 
     if (wheel->modifiers() & Qt::ControlModifier) {
+        cancel();
         const qint64 nowMs = m_clock.elapsed();
         if (wheel->phase() == Qt::ScrollBegin || wheel->phase() == Qt::ScrollEnd
             || (m_lastZoomMs >= 0 && nowMs - m_lastZoomMs > 250)) {
@@ -210,9 +229,15 @@ bool KineticScroller::eventFilter(QObject *watched, QEvent *event) {
                    << "angleDelta=" << wheel->angleDelta();
     }
 
-    const qreal currentY = m_flickable->property("contentY").toReal();
-    const qreal contentH = m_flickable->property("contentHeight").toReal();
-    const qreal viewH = m_flickable->property("height").toReal();
+    const qreal currentY = m_contentYProp.isValid()
+        ? m_contentYProp.read(m_flickable).toReal()
+        : m_flickable->property("contentY").toReal();
+    const qreal contentH = m_contentHeightProp.isValid()
+        ? m_contentHeightProp.read(m_flickable).toReal()
+        : m_flickable->property("contentHeight").toReal();
+    const qreal viewH = m_heightProp.isValid()
+        ? m_heightProp.read(m_flickable).toReal()
+        : m_flickable->property("height").toReal();
     const qreal maxY = std::max<qreal>(0.0, contentH - viewH);
 
     qreal dpr = 1.0;
@@ -225,8 +250,12 @@ bool KineticScroller::eventFilter(QObject *watched, QEvent *event) {
                                     static_cast<int>(wheel->phase()),
                                     m_stepPixels,
                                     dpr);
-    if (nextY != currentY)
-        m_flickable->setProperty("contentY", nextY);
+    if (nextY != currentY) {
+        if (m_contentYProp.isValid())
+            m_contentYProp.write(m_flickable, nextY);
+        else
+            m_flickable->setProperty("contentY", nextY);
+    }
 
     // Arm a fallback release timer in case the compositor sends pixel-delta
     // touchpad events with NoScrollPhase or drops ScrollEnd.

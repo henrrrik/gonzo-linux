@@ -3,20 +3,30 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 
-Rectangle {
+Popup {
     id: panel
     signal closeRequested()
+
+    modal: true
+    focus: true
+    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+    anchors.centerIn: parent
+    width: Math.min(540, parent ? parent.width - 48 : 540)
+    height: Math.min(contentCol.implicitHeight + 32, parent ? Math.max(160, parent.height - 48) : 500)
+    padding: 0
 
     Material.theme: theme.darkMode ? Material.Dark : Material.Light
     Material.accent: theme.accent
     Material.roundedScale: theme.radius
 
-    width: Math.min(540, parent ? parent.width - 48 : 540)
-    implicitHeight: contentCol.implicitHeight + 32
-    color: theme.panelBackground
-    border.color: theme.borderColor
-    border.width: 1
-    radius: theme.radius
+    onClosed: panel.closeRequested()
+
+    background: Rectangle {
+        color: theme.panelBackground
+        border.color: theme.borderColor
+        border.width: 1
+        radius: theme.radius
+    }
 
     readonly property var rows: [
         { keys: "Ctrl+N", label: qsTr("New window") },
@@ -36,59 +46,71 @@ Rectangle {
         { keys: "Ctrl+Q", label: qsTr("Quit") }
     ]
 
-    ColumnLayout {
-        id: contentCol
-        anchors.fill: parent
-        anchors.margins: 16
-        spacing: 8
+    contentItem: Flickable {
+        clip: true
+        contentWidth: width
+        contentHeight: contentCol.implicitHeight + 32
+        boundsBehavior: Flickable.StopAtBounds
 
-        RowLayout {
-            Layout.fillWidth: true
-
-            Label {
-                text: qsTr("Keyboard Shortcuts")
-                font.family: backend.fontFamily
-                font.pixelSize: 14
-                font.bold: true
-                color: theme.foreground
-                Layout.fillWidth: true
-            }
-
-            ToolButton {
-                text: "×"
-                font.pixelSize: 15
-                onClicked: panel.closeRequested()
-            }
+        ScrollBar.vertical: ScrollBar {
+            policy: ScrollBar.AsNeeded
         }
 
-        Repeater {
-            model: panel.rows
-            delegate: RowLayout {
+        ColumnLayout {
+            id: contentCol
+            x: 16
+            y: 16
+            width: parent.width - 32
+            spacing: 8
+
+            RowLayout {
                 Layout.fillWidth: true
-                spacing: 12
 
                 Label {
-                    text: modelData.label
-                    color: theme.foreground
+                    text: qsTr("Keyboard Shortcuts")
                     font.family: backend.fontFamily
-                    font.pixelSize: 12
+                    font.pixelSize: 14
+                    font.bold: true
+                    color: theme.foreground
                     Layout.fillWidth: true
-                    elide: Text.ElideRight
                 }
 
-                Rectangle {
-                    color: theme.codeBackground
-                    radius: Math.min(4, theme.radius)
-                    implicitWidth: keyLabel.implicitWidth + 12
-                    implicitHeight: keyLabel.implicitHeight + 4
+                ToolButton {
+                    text: "×"
+                    font.pixelSize: 15
+                    onClicked: panel.close()
+                }
+            }
+
+            Repeater {
+                model: panel.rows
+                delegate: RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 12
 
                     Label {
-                        id: keyLabel
-                        anchors.centerIn: parent
-                        text: modelData.keys
-                        color: theme.muted
+                        text: modelData.label
+                        color: theme.foreground
                         font.family: backend.fontFamily
-                        font.pixelSize: 11
+                        font.pixelSize: 12
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                    }
+
+                    Rectangle {
+                        color: theme.codeBackground
+                        radius: Math.min(4, theme.radius)
+                        implicitWidth: keyLabel.implicitWidth + 12
+                        implicitHeight: keyLabel.implicitHeight + 4
+
+                        Label {
+                            id: keyLabel
+                            anchors.centerIn: parent
+                            text: modelData.keys
+                            color: theme.muted
+                            font.family: backend.fontFamily
+                            font.pixelSize: 11
+                        }
                     }
                 }
             }

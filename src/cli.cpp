@@ -4,6 +4,7 @@
 #include "markdown.h"
 #include "spellchecker.h"
 #include "textmetrics.h"
+#include "translator.h"
 
 #include <QDir>
 #include <QFile>
@@ -14,7 +15,38 @@
 #include <QSaveFile>
 #include <cstdio>
 
+#ifndef GONZO_VERSION
+#define GONZO_VERSION "0.2.0"
+#endif
+
 namespace {
+
+int countParagraphs(const QString &text) {
+    int paragraphs = 0;
+    bool inParagraph = false;
+    bool lineHasContent = false;
+    const qsizetype len = text.size();
+    for (qsizetype i = 0; i <= len; ++i) {
+        const bool atEnd = (i == len);
+        const QChar ch = atEnd ? QChar() : text.at(i);
+        if (atEnd || ch == QLatin1Char('\n') || ch == QLatin1Char('\r')) {
+            if (lineHasContent) {
+                if (!inParagraph) {
+                    ++paragraphs;
+                    inParagraph = true;
+                }
+            } else {
+                inParagraph = false;
+            }
+            lineHasContent = false;
+            if (!atEnd && ch == QLatin1Char('\r') && i + 1 < len && text.at(i + 1) == QLatin1Char('\n'))
+                ++i;
+        } else if (!ch.isSpace()) {
+            lineHasContent = true;
+        }
+    }
+    return paragraphs;
+}
 
 void emitLine(const QString &text, FILE *stream, QString *capture) {
     const QString line = text.endsWith(QLatin1Char('\n')) ? text : (text + QLatin1Char('\n'));
@@ -26,18 +58,27 @@ void emitLine(const QString &text, FILE *stream, QString *capture) {
 
 int runStats(const QStringList &args, QString *out, QString *err) {
     bool json = false;
+    bool endOfOptions = false;
     QString filePath;
     for (int i = 2; i < args.size(); ++i) {
-        if (args.at(i) == QStringLiteral("--json"))
+        const QString &arg = args.at(i);
+        if (!endOfOptions && arg == QStringLiteral("--")) {
+            endOfOptions = true;
+            continue;
+        }
+        if (!endOfOptions && arg == QStringLiteral("--json")) {
             json = true;
-        else if (args.at(i) == QStringLiteral("--help") || args.at(i) == QStringLiteral("-h")) {
+        } else if (!endOfOptions && (arg == QStringLiteral("--help") || arg == QStringLiteral("-h"))) {
             emitLine(QStringLiteral("Usage: gonzo-writer stats [--json] <file>"), stdout, out);
             return 0;
-        } else if (args.at(i).startsWith(QLatin1Char('-'))) {
-            emitLine(QStringLiteral("Unknown option: %1").arg(args.at(i)), stderr, err);
+        } else if (!endOfOptions && arg.startsWith(QLatin1Char('-'))) {
+            emitLine(QStringLiteral("Unknown option: %1").arg(arg), stderr, err);
             return 1;
+        } else if (filePath.isEmpty()) {
+            filePath = arg;
         } else {
-            filePath = args.at(i);
+            emitLine(QStringLiteral("Unexpected argument: %1").arg(arg), stderr, err);
+            return 1;
         }
     }
 
@@ -67,16 +108,7 @@ int runStats(const QStringList &args, QString *out, QString *err) {
             ++links;
     }
 
-    int paragraphs = 0;
-    bool inParagraph = false;
-    for (const QString &line : EditorCommands::normalize(read.text).split(QLatin1Char('\n'))) {
-        if (line.trimmed().isEmpty()) {
-            inParagraph = false;
-        } else if (!inParagraph) {
-            ++paragraphs;
-            inParagraph = true;
-        }
-    }
+    const int paragraphs = countParagraphs(read.text);
 
     if (json) {
         QJsonObject obj{
@@ -103,23 +135,32 @@ int runStats(const QStringList &args, QString *out, QString *err) {
     return 0;
 }
 
-int runCheck(const QStringList &args, QString *out, QString *err) {
+int runCheck(const QStringList &args, QString *out, QString *err, const QString &homeOverride) {
     bool json = false;
     bool spell = false;
+    bool endOfOptions = false;
     QString filePath;
     for (int i = 2; i < args.size(); ++i) {
-        if (args.at(i) == QStringLiteral("--json"))
+        const QString &arg = args.at(i);
+        if (!endOfOptions && arg == QStringLiteral("--")) {
+            endOfOptions = true;
+            continue;
+        }
+        if (!endOfOptions && arg == QStringLiteral("--json")) {
             json = true;
-        else if (args.at(i) == QStringLiteral("--spell"))
+        } else if (!endOfOptions && arg == QStringLiteral("--spell")) {
             spell = true;
-        else if (args.at(i) == QStringLiteral("--help") || args.at(i) == QStringLiteral("-h")) {
+        } else if (!endOfOptions && (arg == QStringLiteral("--help") || arg == QStringLiteral("-h"))) {
             emitLine(QStringLiteral("Usage: gonzo-writer check [--json] [--spell] <file>"), stdout, out);
             return 0;
-        } else if (args.at(i).startsWith(QLatin1Char('-'))) {
-            emitLine(QStringLiteral("Unknown option: %1").arg(args.at(i)), stderr, err);
+        } else if (!endOfOptions && arg.startsWith(QLatin1Char('-'))) {
+            emitLine(QStringLiteral("Unknown option: %1").arg(arg), stderr, err);
             return 1;
+        } else if (filePath.isEmpty()) {
+            filePath = arg;
         } else {
-            filePath = args.at(i);
+            emitLine(QStringLiteral("Unexpected argument: %1").arg(arg), stderr, err);
+            return 1;
         }
     }
 
@@ -141,7 +182,9 @@ int runCheck(const QStringList &args, QString *out, QString *err) {
     QJsonArray spellingIssues;
     bool spellChecked = false;
     if (spell) {
-        SpellChecker checker;
+        const QDir home(homeOverride.isEmpty() ? QDir::homePath() : homeOverride);
+        const QString omarchyLang = Translator::readLanguage(home.filePath(QStringLiteral(".config/omarchy/language")));
+        SpellChecker checker(omarchyLang);
         if (!checker.isAvailable()) {
             const QString msg = QStringLiteral("No Hunspell dictionary installed.");
             if (json) {
@@ -246,6 +289,12 @@ bool isCliCommand(const QStringList &arguments) {
     if (arguments.size() < 2)
         return false;
     const QString &cmd = arguments.at(1);
+    if (cmd == QStringLiteral("--"))
+        return false;
+    if (cmd == QStringLiteral("open")) {
+        return arguments.size() >= 3
+            && (arguments.at(2) == QStringLiteral("-h") || arguments.at(2) == QStringLiteral("--help"));
+    }
     return cmd == QStringLiteral("-h")
         || cmd == QStringLiteral("--help")
         || cmd == QStringLiteral("help")
@@ -253,7 +302,8 @@ bool isCliCommand(const QStringList &arguments) {
         || cmd == QStringLiteral("--version")
         || cmd == QStringLiteral("stats")
         || cmd == QStringLiteral("check")
-        || cmd == QStringLiteral("skill");
+        || cmd == QStringLiteral("skill")
+        || cmd.startsWith(QLatin1Char('-'));
 }
 
 QString usageText() {
@@ -273,17 +323,24 @@ int run(const QStringList &arguments, QString *stdoutOut, QString *stderrOut,
         emitLine(usageText(), stdout, stdoutOut);
         return 0;
     }
+    if (cmd == QStringLiteral("open") && arguments.size() >= 3
+        && (arguments.at(2) == QStringLiteral("-h") || arguments.at(2) == QStringLiteral("--help"))) {
+        emitLine(QStringLiteral("Usage: gonzo-writer open [file]"), stdout, stdoutOut);
+        return 0;
+    }
     if (cmd == QStringLiteral("-v") || cmd == QStringLiteral("--version")) {
-        emitLine(QStringLiteral("gonzo-writer 0.2.0"), stdout, stdoutOut);
+        emitLine(QStringLiteral("gonzo-writer ") + QStringLiteral(GONZO_VERSION), stdout, stdoutOut);
         return 0;
     }
     if (cmd == QStringLiteral("stats"))
         return runStats(arguments, stdoutOut, stderrOut);
     if (cmd == QStringLiteral("check"))
-        return runCheck(arguments, stdoutOut, stderrOut);
+        return runCheck(arguments, stdoutOut, stderrOut, homeOverride);
     if (cmd == QStringLiteral("skill"))
         return runSkill(arguments, stdoutOut, stderrOut, homeOverride);
 
+    if (cmd.startsWith(QLatin1Char('-')))
+        emitLine(QStringLiteral("Unknown option: %1").arg(cmd), stderr, stderrOut);
     emitLine(usageText(), stderr, stderrOut);
     return 1;
 }
@@ -292,6 +349,13 @@ std::optional<QString> fileArgumentForGui(const QStringList &arguments) {
     if (arguments.size() < 2)
         return std::nullopt;
     if (arguments.at(1) == QStringLiteral("open")) {
+        if (arguments.size() >= 4 && arguments.at(2) == QStringLiteral("--"))
+            return arguments.at(3);
+        if (arguments.size() >= 3 && arguments.at(2) != QStringLiteral("--"))
+            return arguments.at(2);
+        return std::nullopt;
+    }
+    if (arguments.at(1) == QStringLiteral("--")) {
         if (arguments.size() >= 3)
             return arguments.at(2);
         return std::nullopt;

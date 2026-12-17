@@ -69,10 +69,81 @@ void forEachParagraph(const QString &source, Fn &&body) {
     }
 }
 
-struct Rule {
-    QRegularExpression regex;
-    QList<std::pair<int, MarkdownStyle>> groups;
+struct ParagraphFlags {
+    ushort firstNonSpace = 0;
+    bool startsWithHash = false;
+    bool hasStar = false;
+    bool hasDoubleStar = false;
+    bool hasUnderscore = false;
+    bool hasDoubleUnderscore = false;
+    bool hasBacktick = false;
+    bool hasBracketPair = false;
 };
+
+// Single O(n) pre-scan so plain prose paragraphs skip all regex engines.
+ParagraphFlags scanParagraphFlags(const QString &paragraph) {
+    ParagraphFlags f;
+    const QChar *data = paragraph.constData();
+    const int len = static_cast<int>(paragraph.size());
+    if (len == 0)
+        return f;
+
+    f.startsWithHash = (data[0].unicode() == '#');
+    bool seenOpenBracket = false;
+    ushort prev = 0;
+    for (int i = 0; i < len; ++i) {
+        const ushort c = data[i].unicode();
+        if (f.firstNonSpace == 0 && !data[i].isSpace())
+            f.firstNonSpace = c;
+        if (c == '*') {
+            f.hasStar = true;
+            if (prev == '*')
+                f.hasDoubleStar = true;
+        } else if (c == '_') {
+            f.hasUnderscore = true;
+            if (prev == '_')
+                f.hasDoubleUnderscore = true;
+        } else if (c == '`') {
+            f.hasBacktick = true;
+        } else if (c == '[') {
+            seenOpenBracket = true;
+        } else if (c == ']' && seenOpenBracket) {
+            f.hasBracketPair = true;
+        }
+        prev = c;
+    }
+    return f;
+}
+
+// Linear-time replacement for `([^`]+)` avoiding PCRE2 invocation overhead.
+QList<TextRange> codeSpans(const QString &paragraph) {
+    QList<TextRange> out;
+    const QChar *data = paragraph.constData();
+    const int len = static_cast<int>(paragraph.size());
+    int i = 0;
+    while (i < len) {
+        if (data[i].unicode() != '`') {
+            ++i;
+            continue;
+        }
+        const int open = i;
+        int j = i + 1;
+        while (j < len && data[j].unicode() != '`')
+            ++j;
+        if (j == i + 1) {
+            // Back-to-back ``: let the second backtick try opening a span.
+            i = j;
+            continue;
+        }
+        if (j < len) {
+            out.append(TextRange{open, j - open + 1});
+            i = j + 1;
+        } else {
+            break;
+        }
+    }
+    return out;
+}
 
 QRegularExpression compileParagraphRegex(const QString &pattern) {
     // Paragraphs are split before matching, so anchors bind strictly to the
@@ -80,29 +151,35 @@ QRegularExpression compileParagraphRegex(const QString &pattern) {
     return QRegularExpression(pattern);
 }
 
-const QRegularExpression &codeRegex() {
-    static const QRegularExpression re = compileParagraphRegex(QStringLiteral("`([^`]+)`"));
+const QRegularExpression &headingRegex() {
+    static const QRegularExpression re = compileParagraphRegex(QStringLiteral("^(#{1,6}[\\t ]+)(.*)$"));
     return re;
 }
 
-const QList<Rule> &markdownRules() {
-    static const QList<Rule> rules = {
-        {compileParagraphRegex(QStringLiteral("^(#{1,6}[\\t ]+)(.*)$")),
-         {{1, MarkdownStyle::Marker}, {2, MarkdownStyle::Heading}}},
-        {compileParagraphRegex(QStringLiteral("^(\\s*>+\\s?)(.*)$")),
-         {{1, MarkdownStyle::Marker}, {2, MarkdownStyle::Quote}}},
-        {compileParagraphRegex(QStringLiteral("^(\\s*(?:[-+*]|\\d+[.)])\\s+)")),
-         {{1, MarkdownStyle::Marker}}},
-        {compileParagraphRegex(QStringLiteral("^\\s{0,3}([-*_])(?:\\s*\\1){2,}\\s*$")),
-         {{0, MarkdownStyle::Marker}}},
-        {compileParagraphRegex(QStringLiteral("(\\*\\*|__)(.+?)(\\1)")),
-         {{1, MarkdownStyle::Marker}, {2, MarkdownStyle::Bold}, {3, MarkdownStyle::Marker}}},
-        {compileParagraphRegex(QStringLiteral("(?<!\\*)\\*([^*\n]+)\\*(?!\\*)|(?<!_)_([^_\n]+)_(?!_)")),
-         {{0, MarkdownStyle::Marker}, {1, MarkdownStyle::Italic}, {2, MarkdownStyle::Italic}}},
-        // Code runs last so emphasis inside backticks is displayed as code.
-        {codeRegex(), {{0, MarkdownStyle::Code}}}
-    };
-    return rules;
+const QRegularExpression &quoteRegex() {
+    static const QRegularExpression re = compileParagraphRegex(QStringLiteral("^(\\s*>+\\s?)(.*)$"));
+    return re;
+}
+
+const QRegularExpression &listRegex() {
+    static const QRegularExpression re = compileParagraphRegex(QStringLiteral("^(\\s*(?:[-+*]|\\d+[.)])\\s+)"));
+    return re;
+}
+
+const QRegularExpression &hrRegex() {
+    static const QRegularExpression re = compileParagraphRegex(QStringLiteral("^\\s{0,3}([-*_])(?:\\s*\\1){2,}\\s*$"));
+    return re;
+}
+
+const QRegularExpression &boldRegex() {
+    static const QRegularExpression re = compileParagraphRegex(QStringLiteral("(\\*\\*|__)(.+?)(\\1)"));
+    return re;
+}
+
+const QRegularExpression &italicRegex() {
+    static const QRegularExpression re = compileParagraphRegex(
+        QStringLiteral("(?<!\\*)\\*([^*\n]+)\\*(?!\\*)|(?<![\\p{L}\\p{N}_])_([^_\n]+)_(?![\\p{L}\\p{N}_])"));
+    return re;
 }
 
 } // namespace
@@ -145,41 +222,139 @@ TextRange range(const QString &text, TextRange covering) {
 
 namespace Markdown {
 
-QList<MarkdownSpan> paragraphSpans(const QString &paragraph) {
-    QList<MarkdownSpan> result;
+ParagraphAnalysis analyzeParagraph(const QString &paragraph) {
+    ParagraphAnalysis out;
     if (paragraph.isEmpty() || paragraph.size() > kMaxParagraphLength)
-        return result;
+        return out;
 
-    for (const Rule &rule : markdownRules()) {
-        const bool isCodeRule = rule.groups.size() == 1 && rule.groups.first().second == MarkdownStyle::Code;
-        if (isCodeRule) {
-            for (const LinkPart &link : linkParts(paragraph)) {
-                result.append(MarkdownSpan{link.whole.start, link.whole.length, MarkdownStyle::Marker, 0});
-                result.append(MarkdownSpan{link.label.start, link.label.length, MarkdownStyle::Link, 0});
-            }
+    const ParagraphFlags flags = scanParagraphFlags(paragraph);
+    const QList<LinkPart> links = flags.hasBracketPair ? linkParts(paragraph) : QList<LinkPart>{};
+
+    auto insideLinkDestination = [&links](int pos) {
+        for (const LinkPart &link : links) {
+            if (pos >= link.destination.start && pos < link.destination.end())
+                return true;
         }
+        return false;
+    };
 
-        QRegularExpressionMatchIterator it = rule.regex.globalMatch(paragraph);
-        while (it.hasNext()) {
-            const QRegularExpressionMatch match = it.next();
-            for (const auto &[group, style] : rule.groups) {
-                const int start = static_cast<int>(match.capturedStart(group));
-                const int len = static_cast<int>(match.capturedLength(group));
-                if (start < 0 || len <= 0)
-                    continue;
-                if (style == MarkdownStyle::Heading) {
-                    const QString prefix = match.captured(1);
-                    int level = 0;
-                    while (level < prefix.size() && prefix.at(level) == QLatin1Char('#'))
-                        ++level;
-                    result.append(MarkdownSpan{start, len, MarkdownStyle::Heading, std::clamp(level, 1, 6)});
-                } else {
-                    result.append(MarkdownSpan{start, len, style, 0});
-                }
+    // 1. Block-level rules (each guarded by first-character check).
+    if (flags.startsWithHash) {
+        const QRegularExpressionMatch m = headingRegex().match(paragraph);
+        if (m.hasMatch()) {
+            const int mStart = static_cast<int>(m.capturedStart(1));
+            const int mLen = static_cast<int>(m.capturedLength(1));
+            if (mStart >= 0 && mLen > 0)
+                out.spans.append(MarkdownSpan{mStart, mLen, MarkdownStyle::Marker, 0});
+            const int hStart = static_cast<int>(m.capturedStart(2));
+            const int hLen = static_cast<int>(m.capturedLength(2));
+            if (hStart >= 0 && hLen > 0) {
+                int level = 0;
+                while (level < mLen && paragraph.at(mStart + level) == QLatin1Char('#'))
+                    ++level;
+                out.spans.append(MarkdownSpan{hStart, hLen, MarkdownStyle::Heading, std::clamp(level, 1, 6)});
             }
         }
     }
-    return result;
+
+    if (flags.firstNonSpace == '>') {
+        const QRegularExpressionMatch m = quoteRegex().match(paragraph);
+        if (m.hasMatch()) {
+            const int mStart = static_cast<int>(m.capturedStart(1));
+            const int mLen = static_cast<int>(m.capturedLength(1));
+            if (mStart >= 0 && mLen > 0)
+                out.spans.append(MarkdownSpan{mStart, mLen, MarkdownStyle::Marker, 0});
+            const int qStart = static_cast<int>(m.capturedStart(2));
+            const int qLen = static_cast<int>(m.capturedLength(2));
+            if (qStart >= 0 && qLen > 0)
+                out.spans.append(MarkdownSpan{qStart, qLen, MarkdownStyle::Quote, 0});
+        }
+    }
+
+    if (flags.firstNonSpace == '-' || flags.firstNonSpace == '+' || flags.firstNonSpace == '*'
+        || (flags.firstNonSpace >= '0' && flags.firstNonSpace <= '9')) {
+        const QRegularExpressionMatch m = listRegex().match(paragraph);
+        if (m.hasMatch()) {
+            const int start = static_cast<int>(m.capturedStart(1));
+            const int len = static_cast<int>(m.capturedLength(1));
+            if (start >= 0 && len > 0)
+                out.spans.append(MarkdownSpan{start, len, MarkdownStyle::Marker, 0});
+        }
+    }
+
+    if (flags.firstNonSpace == '-' || flags.firstNonSpace == '*' || flags.firstNonSpace == '_') {
+        const QRegularExpressionMatch m = hrRegex().match(paragraph);
+        if (m.hasMatch()) {
+            const int start = static_cast<int>(m.capturedStart(0));
+            const int len = static_cast<int>(m.capturedLength(0));
+            if (start >= 0 && len > 0)
+                out.spans.append(MarkdownSpan{start, len, MarkdownStyle::Marker, 0});
+        }
+    }
+
+    // 2. Inline emphasis (skipped when syntax chars are absent).
+    if (flags.hasDoubleStar || flags.hasDoubleUnderscore) {
+        QRegularExpressionMatchIterator it = boldRegex().globalMatch(paragraph);
+        while (it.hasNext()) {
+            const QRegularExpressionMatch m = it.next();
+            const int mStart = static_cast<int>(m.capturedStart(0));
+            const int mEnd = static_cast<int>(m.capturedEnd(0));
+            if (mEnd > mStart && !links.isEmpty()
+                && (insideLinkDestination(mStart) || insideLinkDestination(mEnd - 1))) {
+                continue;
+            }
+            for (const auto &[group, style] : std::initializer_list<std::pair<int, MarkdownStyle>>{
+                     {1, MarkdownStyle::Marker}, {2, MarkdownStyle::Bold}, {3, MarkdownStyle::Marker}}) {
+                const int s = static_cast<int>(m.capturedStart(group));
+                const int l = static_cast<int>(m.capturedLength(group));
+                if (s >= 0 && l > 0)
+                    out.spans.append(MarkdownSpan{s, l, style, 0});
+            }
+        }
+    }
+
+    if (flags.hasStar || flags.hasUnderscore) {
+        QRegularExpressionMatchIterator it = italicRegex().globalMatch(paragraph);
+        while (it.hasNext()) {
+            const QRegularExpressionMatch m = it.next();
+            const int mStart = static_cast<int>(m.capturedStart(0));
+            const int mEnd = static_cast<int>(m.capturedEnd(0));
+            if (mEnd > mStart && !links.isEmpty()
+                && (insideLinkDestination(mStart) || insideLinkDestination(mEnd - 1))) {
+                continue;
+            }
+            for (const auto &[group, style] : std::initializer_list<std::pair<int, MarkdownStyle>>{
+                     {0, MarkdownStyle::Marker}, {1, MarkdownStyle::Italic}, {2, MarkdownStyle::Italic}}) {
+                const int s = static_cast<int>(m.capturedStart(group));
+                const int l = static_cast<int>(m.capturedLength(group));
+                if (s >= 0 && l > 0)
+                    out.spans.append(MarkdownSpan{s, l, style, 0});
+            }
+        }
+    }
+
+    // 3. Links and inline code (code runs last so emphasis inside backticks renders as code).
+    for (const LinkPart &link : links) {
+        out.spans.append(MarkdownSpan{link.whole.start, link.whole.length, MarkdownStyle::Marker, 0});
+        out.spans.append(MarkdownSpan{link.label.start, link.label.length, MarkdownStyle::Link, 0});
+    }
+
+    if (flags.hasBacktick) {
+        const QList<TextRange> codes = codeSpans(paragraph);
+        out.spellingExclusions.reserve(codes.size() + links.size());
+        for (const TextRange &code : codes) {
+            out.spans.append(MarkdownSpan{code.start, code.length, MarkdownStyle::Code, 0});
+            out.spellingExclusions.append(code);
+        }
+    }
+    for (const LinkPart &link : links)
+        out.spellingExclusions.append(link.destination);
+
+    return out;
+}
+
+QList<MarkdownSpan> paragraphSpans(const QString &paragraph) {
+    return analyzeParagraph(paragraph).spans;
 }
 
 QList<MarkdownSpan> spans(const QString &text) {
@@ -198,14 +373,13 @@ QList<TextRange> paragraphSpellingExclusions(const QString &paragraph) {
     if (paragraph.isEmpty() || paragraph.size() > kMaxParagraphLength)
         return ranges;
 
-    QRegularExpressionMatchIterator it = codeRegex().globalMatch(paragraph);
-    while (it.hasNext()) {
-        const QRegularExpressionMatch match = it.next();
-        ranges.append(TextRange{static_cast<int>(match.capturedStart(0)),
-                                static_cast<int>(match.capturedLength(0))});
+    const ParagraphFlags flags = scanParagraphFlags(paragraph);
+    if (flags.hasBacktick)
+        ranges = codeSpans(paragraph);
+    if (flags.hasBracketPair) {
+        for (const LinkPart &link : linkParts(paragraph))
+            ranges.append(link.destination);
     }
-    for (const LinkPart &link : linkParts(paragraph))
-        ranges.append(link.destination);
     return ranges;
 }
 
@@ -337,6 +511,8 @@ std::optional<TextMutation> deleteBackward(const QString &text, TextRange select
 }
 
 QString normalize(const QString &text) {
+    if (!text.contains(QLatin1Char('\r')))
+        return text;
     QString out = text;
     out.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
     out.replace(QLatin1Char('\r'), QLatin1Char('\n'));

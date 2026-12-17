@@ -6,6 +6,7 @@ import QtQuick.Layouts
 Rectangle {
     id: bar
     property bool replaceVisible: false
+    readonly property bool inputFocused: findField.activeFocus || replaceField.activeFocus
 
     signal queryChanged(string query)
     signal findNextRequested()
@@ -35,6 +36,19 @@ Rectangle {
         findField.text = q
     }
 
+    function currentQuery() {
+        return findField.text
+    }
+
+    function flushQuery() {
+        if (queryDebounce.running) {
+            queryDebounce.stop()
+            bar.queryChanged(findField.text)
+            return true
+        }
+        return false
+    }
+
     Timer {
         id: queryDebounce
         interval: 150
@@ -61,10 +75,8 @@ Rectangle {
                 color: theme.foreground
                 onTextEdited: queryDebounce.restart()
                 Keys.onReturnPressed: function(event) {
-                    if (queryDebounce.running) {
-                        queryDebounce.stop()
-                        bar.queryChanged(text)
-                    }
+                    if (bar.flushQuery())
+                        return
                     if (event.modifiers & Qt.ShiftModifier)
                         bar.findPreviousRequested()
                     else
@@ -94,7 +106,11 @@ Rectangle {
                 font.pixelSize: 12
                 implicitWidth: 28
                 implicitHeight: 28
-                onClicked: bar.findPreviousRequested()
+                focusPolicy: Qt.NoFocus
+                onClicked: {
+                    if (!bar.flushQuery())
+                        bar.findPreviousRequested()
+                }
                 ToolTip.visible: hovered
                 ToolTip.text: qsTr("Previous match")
             }
@@ -104,7 +120,11 @@ Rectangle {
                 font.pixelSize: 12
                 implicitWidth: 28
                 implicitHeight: 28
-                onClicked: bar.findNextRequested()
+                focusPolicy: Qt.NoFocus
+                onClicked: {
+                    if (!bar.flushQuery())
+                        bar.findNextRequested()
+                }
                 ToolTip.visible: hovered
                 ToolTip.text: qsTr("Next match")
             }
@@ -114,6 +134,7 @@ Rectangle {
                 font.pixelSize: 14
                 implicitWidth: 28
                 implicitHeight: 28
+                focusPolicy: Qt.NoFocus
                 onClicked: bar.closeRequested()
                 ToolTip.visible: hovered
                 ToolTip.text: qsTr("Close")
@@ -133,7 +154,10 @@ Rectangle {
                 font.family: backend.fontFamily
                 font.pixelSize: 12
                 color: theme.foreground
-                Keys.onReturnPressed: bar.replaceRequested(text)
+                Keys.onReturnPressed: {
+                    bar.flushQuery()
+                    bar.replaceRequested(text)
+                }
                 Keys.onEscapePressed: bar.closeRequested()
             }
 
@@ -141,14 +165,22 @@ Rectangle {
                 text: qsTr("Replace")
                 font.pixelSize: 11
                 flat: true
-                onClicked: bar.replaceRequested(replaceField.text)
+                focusPolicy: Qt.NoFocus
+                onClicked: {
+                    bar.flushQuery()
+                    bar.replaceRequested(replaceField.text)
+                }
             }
 
             Button {
                 text: qsTr("Replace All")
                 font.pixelSize: 11
                 flat: true
-                onClicked: bar.replaceAllRequested(replaceField.text)
+                focusPolicy: Qt.NoFocus
+                onClicked: {
+                    bar.flushQuery()
+                    bar.replaceAllRequested(replaceField.text)
+                }
             }
         }
     }

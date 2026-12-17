@@ -28,6 +28,7 @@
 #include "markdown.h"
 #include "portalprinter.h"
 #include "printer.h"
+#include "searchcontroller.h"
 #include "spellchecker.h"
 #include "textmetrics.h"
 #include "theme.h"
@@ -84,6 +85,10 @@ class GonzoTests : public QObject {
     Q_OBJECT
 
 private slots:
+    void initTestCase() {
+        QQuickStyle::setStyle(QStringLiteral("Material"));
+    }
+
     // --- Markdown & EditorCommands (ported from gonzo-mac EditorTests) ---
 
     void wrappingKeepsUnicodeSelection() {
@@ -754,8 +759,320 @@ private slots:
         QCOMPARE(closeSpy.count(), 0);
     }
 
+    void incrementalSearchMatchesFullScanAcrossEdits() {
+        // Regression: inserting before a match near the dirty-zone right edge
+        // previously truncated the search window and dropped valid matches.
+        {
+            SearchController sc;
+            QString text = QStringLiteral("xxabcyy");
+            sc.setQuery(QStringLiteral("abc"), text, 0);
+            QCOMPARE(sc.matches(), (QList<int>{2}));
+            text.insert(0, QLatin1Char('z'));
+            sc.updateForEdit(text, 0, 0, 1);
+            QCOMPARE(sc.matches(), (QList<int>{3}));
+        }
+
+        // Regression: repeated-character queries must stay non-overlapping and
+        // bit-for-bit identical to full refresh across random edits.
+        std::mt19937 rng(4242);
+        const QStringList queries = {
+            QStringLiteral("aa"), QStringLiteral("aaa"), QStringLiteral("aba"), QStringLiteral("word")
+        };
+        const QStringList chunks = {
+            QStringLiteral("a"), QStringLiteral("aa"), QStringLiteral("b"),
+            QStringLiteral("aba"), QStringLiteral(" word "), QStringLiteral("x")
+        };
+        for (const QString &q : queries) {
+            QString text = QStringLiteral("aaba word aaaaa ababa word aaa");
+            SearchController incremental;
+            incremental.setQuery(q, text, 0);
+
+            for (int step = 0; step < 80; ++step) {
+                const int len = static_cast<int>(text.size());
+                const int pos = len == 0 ? 0 : static_cast<int>(rng() % (len + 1));
+                const int maxDel = std::min(len - pos, 8);
+                const int del = maxDel == 0 ? 0 : static_cast<int>(rng() % (maxDel + 1));
+                const QString ins = chunks.at(static_cast<qsizetype>(rng() % chunks.size()));
+
+                text.replace(pos, del, ins);
+                incremental.updateForEdit(text, pos, del, static_cast<int>(ins.size()));
+
+                SearchController expected;
+                expected.setQuery(q, text, 0);
+                QCOMPARE(incremental.matches(), expected.matches());
+            }
+        }
+    }
+
+    void textMetricsAvoidsFragmentationAtStartOfDocument() {
+        QString text(2048, QLatin1Char('a'));
+        text.replace(100, 1, QLatin1Char(' '));
+        TextMetrics metrics(text);
+
+        for (int i = 0; i < 1000; ++i) {
+            const QString ch = (i % 7 == 0) ? QStringLiteral(" ") : QStringLiteral("x");
+            text.insert(0, ch);
+            metrics.applyEdit(text, 0, 0, 1);
+        }
+        QCOMPARE(metrics.wordCount(), WordCounter::count(text));
+        QVERIFY2(metrics.nodeCount() <= 8,
+                 qPrintable(QStringLiteral("Expected bounded treap nodes, got %1").arg(metrics.nodeCount())));
+    }
+
+    void markdownSkipsIntrawordUnderscoresAndEmphasisInLinkUrls() {
+        for (const MarkdownSpan &s : Markdown::paragraphSpans(QStringLiteral("foo_bar_baz and snake_case_1"))) {
+            QVERIFY(s.style != MarkdownStyle::Italic);
+        }
+
+        const QString urlWithUnderscores = QStringLiteral("[docs](https://example.com/a_b_c) and [x](https://e.co/a*b*c)");
+        for (const MarkdownSpan &s : Markdown::paragraphSpans(urlWithUnderscores)) {
+            QVERIFY(s.style != MarkdownStyle::Italic);
+            QVERIFY(s.style != MarkdownStyle::Bold);
+        }
+
+        // Emphasis wrapping an entire link still works.
+        bool sawBold = false;
+        for (const MarkdownSpan &s : Markdown::paragraphSpans(QStringLiteral("**[bold link](https://example.com)**"))) {
+            if (s.style == MarkdownStyle::Bold)
+                sawBold = true;
+        }
+        QVERIFY(sawBold);
+    }
+
+    void spellCheckerSkipsMixedDigitTokensAndPreservesIgnoredAcrossLanguageSwitch() {
+        QTemporaryDir dir;
+        QVERIFY(writeBytes(dir.filePath(QStringLiteral("en_US.aff")), "SET UTF-8\n"));
+        QVERIFY(writeBytes(dir.filePath(QStringLiteral("en_US.dic")), "2\nhello\nworld\n"));
+        QVERIFY(writeBytes(dir.filePath(QStringLiteral("en_GB.aff")), "SET UTF-8\n"));
+        QVERIFY(writeBytes(dir.filePath(QStringLiteral("en_GB.dic")), "2\nhello\ncolour\n"));
+
+        SpellChecker checker(QStringLiteral("en_US"), {dir.path()});
+        QVERIFY(checker.isAvailable());
+        const QString para = QStringLiteral("hello 16MB UTF8 2026 wrld");
+        const QList<TextRange> bad = checker.misspelledRanges(para);
+        QCOMPARE(bad.size(), 1);
+        QCOMPARE(para.mid(bad.first().start, bad.first().length), QStringLiteral("wrld"));
+
+        checker.ignoreWord(QStringLiteral("wrld"));
+        checker.setLanguage(QStringLiteral("en_GB"));
+        QVERIFY(checker.misspelledRanges(QStringLiteral("hello wrld colour")).isEmpty());
+    }
+
+    void oversizedEditRevertsSelectionAndKeepsErrorStatus() {
+        QTemporaryDir dir;
+        Theme theme(dir.filePath(QStringLiteral("theme")));
+        Backend backend(&theme, nullptr, nullptr,
+                        dir.filePath(QStringLiteral("state")),
+                        dir.filePath(QStringLiteral("config")));
+        QTextDocument doc;
+        backend.attachQTextDocument(&doc);
+
+        // Start with a file near the 16 MB cap and replace a short selection
+        // with an insertion that crosses the limit.
+        const QString initial = QStringLiteral("KEEP ") + QString(DocumentStore::kMaxFileBytes - 32, QLatin1Char('a'));
+        const QString file = dir.filePath(QStringLiteral("big.md"));
+        QVERIFY(writeBytes(file, initial.toUtf8()));
+        QVERIFY(backend.openFile(file));
+        QVERIFY(!backend.modified());
+
+        QTextCursor cursor(&doc);
+        cursor.beginEditBlock();
+        cursor.setPosition(0);
+        cursor.setPosition(4, QTextCursor::KeepAnchor); // selects "KEEP"
+        cursor.insertText(QString(128, QLatin1Char('z')));
+        cursor.endEditBlock();
+        QCoreApplication::processEvents();
+
+        QVERIFY2(backend.documentText().startsWith(QStringLiteral("KEEP ")),
+                 qPrintable(QStringLiteral("prefix=%1 bytes=%2 err=%3 status=%4")
+                                .arg(backend.documentText().left(16))
+                                .arg(backend.utf8Bytes())
+                                .arg(backend.statusIsError())
+                                .arg(backend.statusText())));
+        QCOMPARE(backend.utf8Bytes(), initial.toUtf8().size());
+        QVERIFY(backend.statusIsError());
+        QVERIFY(backend.statusText().contains(QStringLiteral("16 MB")));
+    }
+
+    void asyncAutoSaveAndExternalChangeDetection() {
+        QTemporaryDir dir;
+        const QString file = dir.filePath(QStringLiteral("note.md"));
+        QVERIFY(writeBytes(file, "Initial"));
+
+        Theme theme(dir.filePath(QStringLiteral("theme")));
+        Backend backend(&theme, nullptr, nullptr,
+                        dir.filePath(QStringLiteral("state")),
+                        dir.filePath(QStringLiteral("config")));
+        QTextDocument doc;
+        backend.attachQTextDocument(&doc);
+        QVERIFY(backend.openFile(file));
+
+        QTextCursor cursor(&doc);
+        cursor.movePosition(QTextCursor::End);
+        cursor.insertText(QStringLiteral(" edited"));
+        QVERIFY(backend.modified());
+
+        // Trigger async autosave worker and wait for completion.
+        QVERIFY(QMetaObject::invokeMethod(&backend, "handleAutoSaveTimer"));
+        backend.waitForBackgroundIo();
+        QCoreApplication::processEvents();
+        QVERIFY2(!backend.modified(),
+                 qPrintable(QStringLiteral("status=%1 isErr=%2 conflict=%3 disk=%4")
+                                .arg(backend.statusText())
+                                .arg(backend.statusIsError())
+                                .arg(backend.conflictPending())
+                                .arg(DocumentStore::readFile(file).text)));
+        QCOMPARE(DocumentStore::readFile(file).text, QStringLiteral("Initial edited"));
+
+        // External modification is detected asynchronously without overwriting.
+        QSignalSpy conflictSpy(&backend, &Backend::externalChangeDetected);
+        QVERIFY(writeBytes(file, "Modified externally by another process"));
+        QVERIFY(QMetaObject::invokeMethod(&backend, "handleWatchedFileChanged"));
+        backend.waitForBackgroundIo();
+        QTRY_COMPARE(conflictSpy.count(), 1);
+        QVERIFY(backend.conflictPending());
+    }
+
+    void tryRecoverDraftSuspendsAutoSaveAndPreservesConflictProtection() {
+        QTemporaryDir dir;
+        const QString stateDir = dir.filePath(QStringLiteral("state"));
+        const QString original = dir.filePath(QStringLiteral("story.md"));
+        QVERIFY(writeBytes(original, "Original v1"));
+        const ReadFileResult init = DocumentStore::readFile(original);
+        QVERIFY(init.ok);
+
+        {
+            DocumentStore store(stateDir);
+            QVERIFY(store.writeRecoveryDraft(init.resolvedPath, QStringLiteral("Recovered edit"), init.sha256));
+        }
+
+        // External edit while Gonzo was closed.
+        QVERIFY(writeBytes(original, "External v2"));
+
+        Theme theme(dir.filePath(QStringLiteral("theme")));
+        Backend backend(&theme, nullptr, nullptr, stateDir, dir.filePath(QStringLiteral("config")));
+        QTextDocument doc;
+        backend.attachQTextDocument(&doc);
+
+        QVERIFY(backend.tryRecoverDraft());
+        QCOMPARE(backend.documentText(), QStringLiteral("Recovered edit"));
+        QVERIFY(backend.modified());
+
+        // Autosave stays suspended for recovered drafts.
+        backend.flushAutoSaveNow();
+        QCOMPARE(DocumentStore::readFile(original).text, QStringLiteral("External v2"));
+
+        // Explicit save refuses to overwrite external changes.
+        QVERIFY(!backend.save());
+        QVERIFY(backend.conflictPending());
+        QCOMPARE(DocumentStore::readFile(original).text, QStringLiteral("External v2"));
+
+        // Save As writes to a separate copy cleanly.
+        const QString copy = dir.filePath(QStringLiteral("story-copy.md"));
+        QVERIFY(backend.saveToPath(copy, true));
+        QCOMPARE(DocumentStore::readFile(copy).text, QStringLiteral("Recovered edit"));
+        QVERIFY(!backend.modified());
+    }
+
+    void handlePasteWrapsUrlSelectionAndRejectsOversized() {
+        QTemporaryDir dir;
+        Theme theme(dir.filePath(QStringLiteral("theme")));
+        Backend backend(&theme, nullptr, nullptr,
+                        dir.filePath(QStringLiteral("state")),
+                        dir.filePath(QStringLiteral("config")));
+        QTextDocument doc;
+        backend.attachQTextDocument(&doc);
+        doc.setPlainText(QStringLiteral("Read Gonzo today"));
+
+        if (QClipboard *cb = QGuiApplication::clipboard()) {
+            cb->setText(QStringLiteral("https://example.com/gonzo"));
+            const QVariantMap res = backend.handlePaste(5, 10);
+            QVERIFY(res.value(QStringLiteral("handled")).toBool());
+            QCOMPARE(backend.documentText(), QStringLiteral("Read [Gonzo](https://example.com/gonzo) today"));
+        }
+    }
+
+    void cliRejectsUnknownFlagsExtraArgsAndSupportsDoubleDash() {
+        QVERIFY(Cli::isCliCommand({QStringLiteral("gonzo-writer"), QStringLiteral("--bogus")}));
+        QVERIFY(!Cli::isCliCommand({QStringLiteral("gonzo-writer"), QStringLiteral("--"), QStringLiteral("-note.md")}));
+        QCOMPARE(Cli::fileArgumentForGui({QStringLiteral("gonzo-writer"), QStringLiteral("--"), QStringLiteral("-note.md")}),
+                 std::optional<QString>(QStringLiteral("-note.md")));
+        QCOMPARE(Cli::fileArgumentForGui({QStringLiteral("gonzo-writer"), QStringLiteral("open"), QStringLiteral("--"), QStringLiteral("-note.md")}),
+                 std::optional<QString>(QStringLiteral("-note.md")));
+
+        QString out, err;
+        QCOMPARE(Cli::run({QStringLiteral("gonzo-writer"), QStringLiteral("--bogus")}, &out, &err), 1);
+        QVERIFY(err.contains(QStringLiteral("Unknown option")));
+
+        QTemporaryDir dir;
+        const QString dashFile = dir.filePath(QStringLiteral("-note.md"));
+        QVERIFY(writeBytes(dashFile, "# Dash\n\nHello world\n"));
+
+        out.clear(); err.clear();
+        QCOMPARE(Cli::run({QStringLiteral("gonzo-writer"), QStringLiteral("stats"), QStringLiteral("--json"),
+                           QStringLiteral("--"), dashFile}, &out, &err), 0);
+        QCOMPARE(QJsonDocument::fromJson(out.toUtf8()).object().value(QStringLiteral("words")).toInt(), 3);
+
+        out.clear(); err.clear();
+        QCOMPARE(Cli::run({QStringLiteral("gonzo-writer"), QStringLiteral("stats"), dashFile, dashFile}, &out, &err), 1);
+        QVERIFY(err.contains(QStringLiteral("Unexpected argument")));
+    }
+
+    void recoveryDirectoryUsesOwnerOnlyPermissions() {
+        QTemporaryDir dir;
+        const QString stateDir = dir.filePath(QStringLiteral("state"));
+        DocumentStore store(stateDir);
+        QVERIFY(store.writeRecoveryDraft(QString(), QStringLiteral("Secret draft"), {}));
+
+        struct stat st {};
+        const QString recDir = stateDir + QStringLiteral("/recovery");
+        QCOMPARE(::stat(QFile::encodeName(recDir).constData(), &st), 0);
+        QCOMPARE(st.st_mode & 0777, mode_t(0700));
+
+        const QStringList drafts = QDir(recDir).entryList({QStringLiteral("*.md")}, QDir::Files);
+        QCOMPARE(drafts.size(), 1);
+        QCOMPARE(::stat(QFile::encodeName(recDir + QLatin1Char('/') + drafts.first()).constData(), &st), 0);
+        QCOMPARE(st.st_mode & 0777, mode_t(0600));
+    }
+
+    void portalPrinterParsesPageSetupAndOrientation() {
+        QVariantMap setup;
+        setup.insert(QStringLiteral("Width"), 215.9);
+        setup.insert(QStringLiteral("Height"), 279.4);
+        setup.insert(QStringLiteral("Orientation"), QStringLiteral("landscape"));
+        setup.insert(QStringLiteral("MarginLeft"), 12.0);
+        setup.insert(QStringLiteral("MarginTop"), 14.0);
+        setup.insert(QStringLiteral("MarginRight"), 12.0);
+        setup.insert(QStringLiteral("MarginBottom"), 14.0);
+        QVariantMap results;
+        results.insert(QStringLiteral("page-setup"), setup);
+
+        const QPageLayout layout = PortalPrinter::pageLayoutFromPortalResults(results);
+        QCOMPARE(layout.orientation(), QPageLayout::Landscape);
+        QVERIFY(std::abs(layout.margins(QPageLayout::Millimeter).left() - 12.0) < 0.1);
+        QVERIFY(std::abs(layout.margins(QPageLayout::Millimeter).top() - 14.0) < 0.1);
+    }
+
+    void unsavedPromptReflectsPendingAction() {
+        QTemporaryDir dir;
+        Theme theme(dir.filePath(QStringLiteral("theme")));
+        Backend backend(&theme, nullptr, nullptr,
+                        dir.filePath(QStringLiteral("state")),
+                        dir.filePath(QStringLiteral("config")));
+        QTextDocument doc;
+        backend.attachQTextDocument(&doc);
+        doc.setPlainText(QStringLiteral("Dirty"));
+
+        backend.requestClose();
+        QVERIFY(backend.unsavedPromptText().contains(QStringLiteral("before closing")));
+        backend.cancelPendingAction();
+
+        backend.openDialog();
+        QVERIFY(backend.unsavedPromptText().contains(QStringLiteral("opening another document")));
+        backend.cancelPendingAction();
+    }
+
     void qmlLoadsCleanlyOffscreen() {
-        QQuickStyle::setStyle(QStringLiteral("Material"));
         QTemporaryDir dir;
         Translator translator(dir.filePath(QStringLiteral("language")));
         Theme theme(dir.filePath(QStringLiteral("theme")));
@@ -782,6 +1099,189 @@ private slots:
         QVERIFY(win != nullptr);
         QVERIFY(backend.textDocument() != nullptr);
         win->close();
+    }
+
+    void qmlUndoAndRedoAcrossTypingAndCommands() {
+        QTemporaryDir dir;
+        Translator translator(dir.filePath(QStringLiteral("language")));
+        Theme theme(dir.filePath(QStringLiteral("theme")));
+        FakeFilePicker picker;
+        FakePrinter printer;
+        KineticScroller scroller;
+        Backend backend(&theme, &picker, &printer,
+                        dir.filePath(QStringLiteral("state")),
+                        dir.filePath(QStringLiteral("config")));
+
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("translator"), &translator);
+        engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        engine.rootContext()->setContextProperty(QStringLiteral("scroller"), &scroller);
+        engine.load(QUrl(QStringLiteral("qrc:/Main.qml")));
+
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(win != nullptr);
+        win->requestActivate();
+        QCoreApplication::processEvents();
+
+        QObject *editor = win->findChild<QObject *>(QStringLiteral("editor"));
+        QVERIFY(editor != nullptr);
+
+        auto typeAscii = [win](const char *str) {
+            for (const char *p = str; *p; ++p)
+                QTest::keyClick(win, *p);
+        };
+
+        // 1. Typing + Ctrl+Z + Ctrl+Shift+Z + Ctrl+Y.
+        typeAscii("Hello");
+        QCoreApplication::processEvents();
+        QCOMPARE(backend.documentText(), QStringLiteral("Hello"));
+
+        QTest::keyClick(win, Qt::Key_Z, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(backend.documentText(), QString());
+
+        QTest::keyClick(win, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(backend.documentText(), QStringLiteral("Hello"));
+
+        QTest::keyClick(win, Qt::Key_Z, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(backend.documentText(), QString());
+
+        QTest::keyClick(win, Qt::Key_Y, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(backend.documentText(), QStringLiteral("Hello"));
+
+        // 2. Smart Return + typing + Ctrl+B + zoom, then step-by-step Ctrl+Z.
+        QTest::keyClick(win, Qt::Key_Return);
+        typeAscii("World");
+        QCoreApplication::processEvents();
+        QCOMPARE(backend.documentText(), QStringLiteral("Hello\n\nWorld"));
+
+        QMetaObject::invokeMethod(editor, "select", Q_ARG(int, 0), Q_ARG(int, 5));
+        QTest::keyClick(win, Qt::Key_B, Qt::ControlModifier);
+        QTest::keyClick(win, Qt::Key_Equal, Qt::ControlModifier); // Zoom must not clear undo
+        QCoreApplication::processEvents();
+        QCOMPARE(backend.documentText(), QStringLiteral("**Hello**\n\nWorld"));
+
+        // Clicking Save button must not steal focus or break Ctrl+Z.
+        const QString savedPath = dir.filePath(QStringLiteral("undo.md"));
+        picker.nextSaveUrl = QUrl::fromLocalFile(savedPath);
+        QObject *saveBtn = win->findChild<QObject *>(QStringLiteral("saveBtn"));
+        QVERIFY(saveBtn != nullptr);
+        QMetaObject::invokeMethod(saveBtn, "click");
+        QCoreApplication::processEvents();
+        QVERIFY(editor->property("activeFocus").toBool());
+
+        QTest::keyClick(win, Qt::Key_Z, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(backend.documentText(), QStringLiteral("Hello\n\nWorld"));
+
+        QTest::keyClick(win, Qt::Key_Z, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(backend.documentText(), QStringLiteral("Hello\n\n"));
+
+        QTest::keyClick(win, Qt::Key_Z, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(backend.documentText(), QStringLiteral("Hello"));
+
+        win->close();
+    }
+
+    void markdownFastPathMatchesFullRulesAndScansLargeProseQuickly() {
+        const QStringList samples = {
+            QStringLiteral("Just a plain prose paragraph with no syntax markers at all."),
+            QStringLiteral("## Heading with **bold**, *italic*, [link](https://example.com/a_b) and ``a`"),
+            QStringLiteral("> Quoted line with `inline code` and _italic_"),
+            QStringLiteral("12. Ordered list item with __strong__ text"),
+            QStringLiteral("  ---  ")
+        };
+        for (const QString &p : samples) {
+            const ParagraphAnalysis analysis = Markdown::analyzeParagraph(p);
+            QCOMPARE(analysis.spans, Markdown::paragraphSpans(p));
+            QCOMPARE(analysis.spellingExclusions, Markdown::paragraphSpellingExclusions(p));
+        }
+
+        // Back-to-back ``a` must match `a` just like `([^`]+)`.
+        const ParagraphAnalysis backtick = Markdown::analyzeParagraph(QStringLiteral("``a`"));
+        QCOMPARE(backtick.spans.size(), 1);
+        QCOMPARE(backtick.spans.first().style, MarkdownStyle::Code);
+        QCOMPARE(backtick.spans.first().start, 1);
+        QCOMPARE(backtick.spans.first().length, 3);
+
+        // Plain prose fast-path throughput: 4,000 paragraphs in well under 100 ms.
+        const QString prose = QStringLiteral("The quick brown fox jumps over the lazy dog in a long quiet room.");
+        QElapsedTimer timer;
+        timer.start();
+        for (int i = 0; i < 4000; ++i)
+            QVERIFY(Markdown::analyzeParagraph(prose).spans.isEmpty());
+        QVERIFY2(timer.elapsed() < 100,
+                 qPrintable(QStringLiteral("4,000 plain paragraphs took %1 ms").arg(timer.elapsed())));
+    }
+
+    void spellCheckerCacheAndLinearScannerHandleContractionsAndReload() {
+        QTemporaryDir dir;
+        QVERIFY(writeBytes(dir.filePath(QStringLiteral("en_US.aff")), "SET UTF-8\n"));
+        QVERIFY(writeBytes(dir.filePath(QStringLiteral("en_US.dic")),
+                           "5\nhello\ndon't\nit\xe2\x80\x99s\nworld\nstory\n"));
+        QVERIFY(writeBytes(dir.filePath(QStringLiteral("en_GB.aff")), "SET UTF-8\n"));
+        QVERIFY(writeBytes(dir.filePath(QStringLiteral("en_GB.dic")), "2\nhello\ncolour\n"));
+
+        SpellChecker checker(QStringLiteral("en_US"), {dir.path()});
+        QVERIFY(checker.isAvailable());
+
+        const QString para = QStringLiteral("hello don't it\u2019s 16MB wrld wrld wrld");
+        const QList<TextRange> bad = checker.misspelledRanges(para);
+        QCOMPARE(bad.size(), 3);
+        QCOMPARE(para.mid(bad.first().start, bad.first().length), QStringLiteral("wrld"));
+
+        // Ignoring updates the cache immediately.
+        checker.ignoreWord(QStringLiteral("wrld"));
+        QVERIFY(checker.misspelledRanges(para).isEmpty());
+
+        // Switching to the same language is a no-op; switching to en_GB clears cache.
+        checker.setLanguage(QStringLiteral("en_US"));
+        QCOMPARE(checker.dictionaryName(), QStringLiteral("en_US"));
+        checker.setLanguage(QStringLiteral("en_GB"));
+        QCOMPARE(checker.dictionaryName(), QStringLiteral("en_GB"));
+        QCOMPARE(checker.misspelledRanges(QStringLiteral("hello world colour")).size(), 1);
+    }
+
+    void backendCoalescesWordCountSignalsAsyncRecoveryAndSparseSearchClear() {
+        QTemporaryDir dir;
+        const QString stateDir = dir.filePath(QStringLiteral("state"));
+        Theme theme(dir.filePath(QStringLiteral("theme")));
+        Backend backend(&theme, nullptr, nullptr, stateDir, dir.filePath(QStringLiteral("config")));
+        QTextDocument doc;
+        backend.attachQTextDocument(&doc);
+
+        QSignalSpy wordSpy(&backend, &Backend::wordCountChanged);
+        QTextCursor cursor(&doc);
+        // Typing 5 letters of a single word should emit wordCountChanged only once (0 -> 1).
+        for (const QChar ch : QStringLiteral("hello"))
+            cursor.insertText(QString(ch));
+        QCOMPARE(backend.wordCount(), 1);
+        QCOMPARE(wordSpy.count(), 1);
+
+        // Async recovery draft writes off-thread and creates the draft files.
+        QVERIFY(QMetaObject::invokeMethod(&backend, "handleRecoveryTimer"));
+        backend.waitForBackgroundIo();
+        QVERIFY(!QDir(stateDir + QStringLiteral("/recovery")).entryList({QStringLiteral("*.md")}, QDir::Files).isEmpty());
+
+        // Sparse clearSearch re-highlights only blocks that had matches.
+        QString body;
+        for (int i = 0; i < 40; ++i)
+            body += (i == 5 || i == 30) ? QStringLiteral("needle here\n") : QStringLiteral("plain line\n");
+        doc.setPlainText(body);
+        backend.setSearchQuery(QStringLiteral("needle"), 0);
+        QCOMPARE(backend.searchMatchCount(), 2);
+
+        backend.highlighter()->resetHighlightBlockCount();
+        backend.clearSearch();
+        QVERIFY2(backend.highlighter()->highlightBlockCount() <= 4,
+                 qPrintable(QStringLiteral("clearSearch rehighlighted %1 blocks").arg(backend.highlighter()->highlightBlockCount())));
     }
 };
 

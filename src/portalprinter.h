@@ -3,6 +3,7 @@
 #include "printer.h"
 
 #include <QDBusConnection>
+#include <QPageLayout>
 #include <QTemporaryFile>
 #include <QVariantMap>
 #include <memory>
@@ -21,8 +22,11 @@ public:
 
     void printMarkdownSource(const QString &title, const QString &text) override;
 
+    static QPageLayout defaultPageLayout();
+    static QPageLayout pageLayoutFromPortalResults(const QVariantMap &results);
     // Exposed for tests to verify PDF generation without a D-Bus print portal.
-    static bool renderPdf(const QString &text, QIODevice *device);
+    static bool renderPdf(const QString &text, QIODevice *device,
+                          const QPageLayout &pageLayout = defaultPageLayout());
 
 private slots:
     void handlePrepareResponse(uint response, const QVariantMap &results);
@@ -30,7 +34,7 @@ private slots:
 
 private:
     void cleanup();
-    void sendPdfToPortal(uint token);
+    void sendPdfToPortal(uint token, const QPageLayout &pageLayout);
 
     QDBusConnection m_bus;
     QString m_title;

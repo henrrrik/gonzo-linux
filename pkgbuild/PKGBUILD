@@ -4,20 +4,25 @@ pkgrel=1
 pkgdesc='A fast, distraction-free Markdown writing app for Omarchy'
 arch=('x86_64' 'aarch64')
 license=('MIT')
-depends=('qt6-base' 'qt6-declarative' 'qt6-wayland' 'xdg-desktop-portal' 'hunspell')
+depends=('hicolor-icon-theme' 'qt6-base' 'qt6-declarative' 'qt6-svg' 'qt6-wayland' 'xdg-desktop-portal' 'hunspell')
 makedepends=('gcc' 'make' 'pkgconf')
 source=()
 sha256sums=()
 
 build() {
-  cd "$startdir/.."
-  ./bin/build
+  mkdir -p "$srcdir/build"
+  cd "$srcdir/build"
+  qmake6 "$startdir/../gonzo-writer.pro" \
+    "QMAKE_CXXFLAGS+=$CXXFLAGS" \
+    "QMAKE_LFLAGS+=$LDFLAGS"
+  make -j"$(nproc)"
 }
 
 package() {
-  cd "$startdir/.."
-  install -Dm755 build/gonzo-writer "$pkgdir/usr/bin/gonzo-writer"
-  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm755 "$srcdir/build/gonzo-writer" "$pkgdir/usr/bin/gonzo-writer"
+  install -Dm644 "$startdir/../LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 "$startdir/gonzo-writer.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/gonzo-writer.svg"
+  install -Dm644 "$startdir/icons/papercraft/gonzo-writer.svg.tpl" "$pkgdir/usr/share/gonzo-writer/icons/papercraft/gonzo-writer.svg.tpl"
+  install -Dm644 "$startdir/icons/arcade/gonzo-writer.svg.tpl" "$pkgdir/usr/share/gonzo-writer/icons/arcade/gonzo-writer.svg.tpl"
   install -Dm644 "$startdir/gonzo-writer.desktop" "$pkgdir/usr/share/applications/gonzo-writer.desktop"
 }

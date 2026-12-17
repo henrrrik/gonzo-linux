@@ -20,10 +20,9 @@ ApplicationWindow {
     property bool closeConfirmed: false
     property bool findOpen: false
     property bool replaceOpen: false
-    property bool shortcutsOpen: false
-    property bool recentsOpen: false
     property int lastWindowedVisibility: Window.Windowed
 
+    readonly property bool modalDialogOpen: unsavedDialog.opened || externalDialog.opened || shortcutsDialog.opened
     readonly property int footerHeight: 36
     readonly property int sideMargin: Math.max(24, Math.floor((editorFlick.width - backend.columnWidth) / 2))
 
@@ -70,8 +69,12 @@ ApplicationWindow {
         findOpen = true
         replaceOpen = withReplace
         var selected = backend.selectionForFind(editor.selectionStart, editor.selectionEnd)
-        if (selected.length > 0 && selected.indexOf("\n") === -1)
+        if (selected.length > 0) {
             findBar.setQueryText(selected)
+            win.revealMatch(backend.setSearchQuery(selected, editor.selectionStart))
+        } else if (findBar.currentQuery().length > 0) {
+            backend.setSearchQuery(findBar.currentQuery(), editor.cursorPosition)
+        }
         findBar.focusFind()
     }
 
@@ -130,21 +133,27 @@ ApplicationWindow {
     }
 
     // Application-wide keyboard shortcuts.
-    Shortcut { sequence: "Ctrl+N"; context: Qt.ApplicationShortcut; onActivated: backend.newWindow() }
-    Shortcut { sequence: "Ctrl+O"; context: Qt.ApplicationShortcut; onActivated: backend.openDialog() }
-    Shortcut { sequence: "Ctrl+Shift+O"; context: Qt.ApplicationShortcut; onActivated: win.recentsOpen = !win.recentsOpen }
-    Shortcut { sequence: "Ctrl+S"; context: Qt.ApplicationShortcut; onActivated: backend.save() }
-    Shortcut { sequence: "Ctrl+Shift+S"; context: Qt.ApplicationShortcut; onActivated: backend.saveAsDialog() }
-    Shortcut { sequence: "Ctrl+P"; context: Qt.ApplicationShortcut; onActivated: backend.printDocument() }
-    Shortcut { sequence: "Ctrl+W"; context: Qt.ApplicationShortcut; onActivated: backend.requestClose() }
-    Shortcut { sequence: "Ctrl+Q"; context: Qt.ApplicationShortcut; onActivated: backend.requestClose() }
+    Shortcut { sequence: "Ctrl+N"; enabled: !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: backend.newWindow() }
+    Shortcut { sequence: "Ctrl+O"; enabled: !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: backend.openDialog() }
+    Shortcut {
+        sequence: "Ctrl+Shift+O"
+        enabled: !win.modalDialogOpen
+        context: Qt.ApplicationShortcut
+        onActivated: recentsPopup.opened ? recentsPopup.close() : recentsPopup.open()
+    }
+    Shortcut { sequence: "Ctrl+S"; enabled: !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: backend.save() }
+    Shortcut { sequence: "Ctrl+Shift+S"; enabled: !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: backend.saveAsDialog() }
+    Shortcut { sequence: "Ctrl+P"; enabled: !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: backend.printDocument() }
+    Shortcut { sequence: "Ctrl+W"; enabled: !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: backend.requestClose() }
+    Shortcut { sequence: "Ctrl+Q"; enabled: !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: backend.requestClose() }
 
-    Shortcut { sequence: "Ctrl+F"; context: Qt.ApplicationShortcut; onActivated: win.openFind(false) }
-    Shortcut { sequences: ["Ctrl+H", "Ctrl+Alt+F"]; context: Qt.ApplicationShortcut; onActivated: win.openFind(true) }
-    Shortcut { sequence: "Ctrl+G"; context: Qt.ApplicationShortcut; onActivated: win.revealMatch(backend.findNext(editor.cursorPosition)) }
-    Shortcut { sequence: "Ctrl+Shift+G"; context: Qt.ApplicationShortcut; onActivated: win.revealMatch(backend.findPrevious(editor.cursorPosition)) }
+    Shortcut { sequence: "Ctrl+F"; enabled: !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: win.openFind(false) }
+    Shortcut { sequences: ["Ctrl+H", "Ctrl+Alt+F"]; enabled: !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: win.openFind(true) }
+    Shortcut { sequence: "Ctrl+G"; enabled: !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: win.revealMatch(backend.findNext(editor.cursorPosition)) }
+    Shortcut { sequence: "Ctrl+Shift+G"; enabled: !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: win.revealMatch(backend.findPrevious(editor.cursorPosition)) }
     Shortcut {
         sequence: "Ctrl+E"
+        enabled: !win.modalDialogOpen
         context: Qt.ApplicationShortcut
         onActivated: {
             var s = backend.selectionForFind(editor.selectionStart, editor.selectionEnd)
@@ -156,25 +165,54 @@ ApplicationWindow {
         }
     }
 
-    Shortcut { sequence: "Ctrl+B"; context: Qt.ApplicationShortcut; onActivated: win.applySelection(backend.applyBold(editor.selectionStart, editor.selectionEnd)) }
-    Shortcut { sequence: "Ctrl+I"; context: Qt.ApplicationShortcut; onActivated: win.applySelection(backend.applyItalic(editor.selectionStart, editor.selectionEnd)) }
-    Shortcut { sequence: "Ctrl+K"; context: Qt.ApplicationShortcut; onActivated: win.applySelection(backend.applyLink(editor.selectionStart, editor.selectionEnd)) }
+    Shortcut { sequence: "Ctrl+B"; enabled: editor.activeFocus && !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: win.applySelection(backend.applyBold(editor.selectionStart, editor.selectionEnd)) }
+    Shortcut { sequence: "Ctrl+I"; enabled: editor.activeFocus && !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: win.applySelection(backend.applyItalic(editor.selectionStart, editor.selectionEnd)) }
+    Shortcut { sequence: "Ctrl+K"; enabled: editor.activeFocus && !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: win.applySelection(backend.applyLink(editor.selectionStart, editor.selectionEnd)) }
+    Shortcut {
+        sequences: [StandardKey.Undo]
+        enabled: !win.modalDialogOpen && !findBar.inputFocused && !editor.inputMethodComposing
+        context: Qt.ApplicationShortcut
+        onActivated: {
+            scroller.cancel()
+            editor.undo()
+            win.ensureCursorVisible()
+        }
+    }
+    Shortcut {
+        sequences: [StandardKey.Redo, "Ctrl+Shift+Z", "Ctrl+Y"]
+        enabled: !win.modalDialogOpen && !findBar.inputFocused && !editor.inputMethodComposing
+        context: Qt.ApplicationShortcut
+        onActivated: {
+            scroller.cancel()
+            editor.redo()
+            win.ensureCursorVisible()
+        }
+    }
 
-    Shortcut { sequences: ["Ctrl+=", "Ctrl++"]; context: Qt.ApplicationShortcut; onActivated: backend.increaseTextSize() }
-    Shortcut { sequence: "Ctrl+-"; context: Qt.ApplicationShortcut; onActivated: backend.decreaseTextSize() }
-    Shortcut { sequence: "Ctrl+0"; context: Qt.ApplicationShortcut; onActivated: backend.resetTextSize() }
+    Shortcut { sequences: ["Ctrl+=", "Ctrl++"]; enabled: !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: { scroller.cancel(); backend.increaseTextSize() } }
+    Shortcut { sequence: "Ctrl+-"; enabled: !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: { scroller.cancel(); backend.decreaseTextSize() } }
+    Shortcut { sequence: "Ctrl+0"; enabled: !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: { scroller.cancel(); backend.resetTextSize() } }
 
-    Shortcut { sequence: "Ctrl+Shift+;"; context: Qt.ApplicationShortcut; onActivated: backend.toggleSpellCheck() }
+    Shortcut { sequence: "Ctrl+Shift+;"; enabled: !win.modalDialogOpen; context: Qt.ApplicationShortcut; onActivated: backend.toggleSpellCheck() }
     Shortcut { sequences: ["F11", "Meta+F"]; context: Qt.ApplicationShortcut; onActivated: win.toggleFullscreen() }
-    Shortcut { sequences: ["Ctrl+?", "Ctrl+/", "F1"]; context: Qt.ApplicationShortcut; onActivated: win.shortcutsOpen = !win.shortcutsOpen }
+    Shortcut {
+        sequences: ["Ctrl+?", "Ctrl+/", "F1"]
+        enabled: !unsavedDialog.opened && !externalDialog.opened
+        context: Qt.ApplicationShortcut
+        onActivated: shortcutsDialog.opened ? shortcutsDialog.close() : shortcutsDialog.open()
+    }
     Shortcut {
         sequence: "Escape"
         context: Qt.ApplicationShortcut
         onActivated: {
-            if (win.shortcutsOpen)
-                win.shortcutsOpen = false
-            else if (win.recentsOpen)
-                win.recentsOpen = false
+            if (unsavedDialog.opened)
+                unsavedDialog.reject()
+            else if (externalDialog.opened)
+                externalDialog.reject()
+            else if (shortcutsDialog.opened)
+                shortcutsDialog.close()
+            else if (recentsPopup.opened)
+                recentsPopup.close()
             else if (win.findOpen)
                 win.closeFind()
         }
@@ -230,6 +268,23 @@ ApplicationWindow {
                 }
             }
 
+            // Let clicks in side margins or bottom overscroll focus the editor.
+            MouseArea {
+                x: 0
+                y: 0
+                width: editorFlick.contentWidth
+                height: editorFlick.contentHeight
+                z: -1
+                cursorShape: Qt.IBeamCursor
+                onPressed: function(mouse) {
+                    scroller.cancel()
+                    editor.forceActiveFocus()
+                    var localX = Math.max(0, Math.min(editor.width - 1, mouse.x - editor.x))
+                    var localY = Math.max(0, Math.min(editor.height - 1, mouse.y - editor.y))
+                    editor.cursorPosition = editor.positionAt(localX, localY)
+                }
+            }
+
             TextArea {
                 id: editor
                 objectName: "editor"
@@ -272,7 +327,7 @@ ApplicationWindow {
                         scroller.cancel()
                         var pos = editor.positionAt(mouse.x, mouse.y)
                         var info = backend.spellingContextAt(pos)
-                        spellMenu.openAt(mouse.x, mouse.y, info)
+                        spellMenu.openAt(mouse.x, mouse.y, info, editor.selectionStart !== editor.selectionEnd)
                     }
                 }
 
@@ -281,7 +336,8 @@ ApplicationWindow {
                     if (editor.inputMethodComposing)
                         return
 
-                    if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                    if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+                        && (event.modifiers & ~Qt.ShiftModifier) === 0) {
                         var shift = (event.modifiers & Qt.ShiftModifier) !== 0
                         var res = backend.handleReturn(editor.selectionStart, editor.selectionEnd, shift)
                         if (res.handled) {
@@ -354,12 +410,14 @@ ApplicationWindow {
 
                 ToolButton {
                     id: openBtn
+                    objectName: "openBtn"
                     text: qsTr("Open")
                     font.family: backend.fontFamily
                     font.pixelSize: 11
                     implicitHeight: 26
                     leftPadding: 8
                     rightPadding: 8
+                    focusPolicy: Qt.NoFocus
                     palette.buttonText: hovered ? theme.foreground : theme.muted
                     onClicked: backend.openDialog()
                     ToolTip.visible: hovered
@@ -368,26 +426,30 @@ ApplicationWindow {
 
                 ToolButton {
                     id: recentBtn
+                    objectName: "recentBtn"
                     text: qsTr("Recent")
                     font.family: backend.fontFamily
                     font.pixelSize: 11
                     implicitHeight: 26
                     leftPadding: 8
                     rightPadding: 8
+                    focusPolicy: Qt.NoFocus
                     palette.buttonText: hovered ? theme.foreground : theme.muted
-                    onClicked: win.recentsOpen = !win.recentsOpen
+                    onClicked: recentsPopup.opened ? recentsPopup.close() : recentsPopup.open()
                     ToolTip.visible: hovered
                     ToolTip.text: qsTr("Recent documents") + " (Ctrl+Shift+O)"
                 }
 
                 ToolButton {
                     id: saveBtn
+                    objectName: "saveBtn"
                     text: qsTr("Save")
                     font.family: backend.fontFamily
                     font.pixelSize: 11
                     implicitHeight: 26
                     leftPadding: 8
                     rightPadding: 8
+                    focusPolicy: Qt.NoFocus
                     palette.buttonText: backend.modified ? theme.accent : (hovered ? theme.foreground : theme.muted)
                     onClicked: backend.save()
                     ToolTip.visible: hovered
@@ -422,18 +484,13 @@ ApplicationWindow {
 
         RecentsPopup {
             id: recentsPopup
-            visible: win.recentsOpen
-            anchors.left: parent.left
-            anchors.bottom: footer.top
-            anchors.leftMargin: 16
-            anchors.bottomMargin: 8
-            z: 15
+            x: 16
+            y: Math.max(8, root.height - win.footerHeight - 8 - height)
             onFilePicked: function(path) {
-                win.recentsOpen = false
                 backend.openFile(path)
                 editor.forceActiveFocus()
             }
-            onCloseRequested: win.recentsOpen = false
+            onCloseRequested: editor.forceActiveFocus()
         }
 
         SpellMenu {
@@ -447,24 +504,37 @@ ApplicationWindow {
                 backend.ignoreWord(word)
                 editor.forceActiveFocus()
             }
-            onToggleSpellPicked: backend.toggleSpellCheck()
+            onCutPicked: {
+                editor.cut()
+                editor.forceActiveFocus()
+            }
+            onCopyPicked: {
+                editor.copy()
+                editor.forceActiveFocus()
+            }
+            onPastePicked: {
+                win.applySelection(backend.handlePaste(editor.selectionStart, editor.selectionEnd))
+                editor.forceActiveFocus()
+            }
+            onSelectAllPicked: {
+                editor.selectAll()
+                editor.forceActiveFocus()
+            }
+            onToggleSpellPicked: {
+                backend.toggleSpellCheck()
+                editor.forceActiveFocus()
+            }
         }
 
         ShortcutsDialog {
             id: shortcutsDialog
-            visible: win.shortcutsOpen
-            anchors.centerIn: parent
-            z: 20
-            onCloseRequested: {
-                win.shortcutsOpen = false
-                editor.forceActiveFocus()
-            }
+            onCloseRequested: editor.forceActiveFocus()
         }
 
         ConfirmDialog {
             id: unsavedDialog
             titleText: qsTr("Unsaved Changes")
-            bodyText: qsTr("Save changes to %1 before closing?").arg(backend.fileName)
+            bodyText: backend.unsavedPromptText
             primaryText: qsTr("Save")
             secondaryText: qsTr("Discard")
             cancelText: qsTr("Cancel")

@@ -62,7 +62,7 @@ private:
     void refreshRounding();
     void connectHyprlandEventSocket();
     void handleHyprlandEventSocket();
-    bool detectPortalDarkMode(bool *known) const;
+    void queryPortalDarkModeAsync();
 
     QString m_directory;
     bool m_usePortal = false;

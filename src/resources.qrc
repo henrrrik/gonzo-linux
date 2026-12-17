@@ -6,6 +6,7 @@
         <file alias="ConfirmDialog.qml">ConfirmDialog.qml</file>
         <file alias="RecentsPopup.qml">RecentsPopup.qml</file>
         <file alias="SpellMenu.qml">SpellMenu.qml</file>
+        <file alias="gonzo-writer.svg">../pkgbuild/gonzo-writer.svg</file>
         <file alias="skill.md">skill.md</file>
         <file alias="i18n/ar.json">i18n/ar.json</file>
         <file alias="i18n/bg.json">i18n/bg.json</file>

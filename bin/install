@@ -3,5 +3,19 @@ set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 "$ROOT/bin/build"
+
+# Install theme-following Omarchy icon templates (Papercraft & Arcade) and
+# re-render the active icon set when running on Omarchy.
+OMARCHY_ICONS="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/icons"
+for set_name in papercraft arcade; do
+    mkdir -p "$OMARCHY_ICONS/$set_name"
+    install -Dm644 "$ROOT/pkgbuild/icons/$set_name/gonzo-writer.svg.tpl" \
+        "$OMARCHY_ICONS/$set_name/gonzo-writer.svg.tpl"
+done
+
 cd "$ROOT/pkgbuild"
-exec makepkg -fsi "$@"
+makepkg -fsi "$@"
+
+if command -v omarchy-theme-set-icons >/dev/null 2>&1; then
+    omarchy-theme-set-icons
+fi

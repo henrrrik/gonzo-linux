@@ -19,6 +19,7 @@ public:
     void setBaseFont(const QFont &font);
     void setSpellChecker(const SpellChecker *checker, bool enabled);
     void setSearch(const QString &query, int currentMatchStart);
+    void clearSearchMatches(const QList<int> &previousMatches);
 
     int highlightBlockCount() const { return m_highlightBlockCount; }
     void resetHighlightBlockCount() { m_highlightBlockCount = 0; }
@@ -42,6 +43,7 @@ private:
 
     QTextCharFormat m_markerFormat;
     QTextCharFormat m_headingBaseFormat;
+    QTextCharFormat m_headingFormats[6];
     QTextCharFormat m_boldFormat;
     QTextCharFormat m_italicFormat;
     QTextCharFormat m_quoteFormat;
@@ -56,4 +58,5 @@ private:
     QString m_searchQuery;
     int m_currentMatchStart = -1;
     int m_highlightBlockCount = 0;
+    bool m_blockHasFormats = false;
 };

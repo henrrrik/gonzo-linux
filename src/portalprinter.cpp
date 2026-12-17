@@ -1,5 +1,6 @@
 #include "portalprinter.h"
 
+#include <QDBusArgument>
 #include <QDBusMessage>
 #include <QDBusObjectPath>
 #include <QDBusPendingCall>
@@ -12,10 +13,23 @@
 #include <QPageLayout>
 #include <QPageSize>
 #include <QPdfWriter>
+#include <QSizeF>
 #include <QTextDocument>
 #include <QUuid>
 
 #include <unistd.h>
+
+namespace {
+
+QVariantMap extractNestedMap(const QVariant &value) {
+    if (value.metaType().id() == QMetaType::QVariantMap)
+        return value.toMap();
+    if (value.canConvert<QDBusArgument>())
+        return qdbus_cast<QVariantMap>(value.value<QDBusArgument>());
+    return {};
+}
+
+} // namespace
 
 PortalPrinter::PortalPrinter(QObject *parent, const QDBusConnection &bus)
     : Printer(parent), m_bus(bus) {}
@@ -24,15 +38,53 @@ PortalPrinter::~PortalPrinter() {
     cleanup();
 }
 
-bool PortalPrinter::renderPdf(const QString &text, QIODevice *device) {
+QPageLayout PortalPrinter::defaultPageLayout() {
+    return QPageLayout(QPageSize(QPageSize::A4),
+                       QPageLayout::Portrait,
+                       QMarginsF(18, 18, 18, 18),
+                       QPageLayout::Millimeter);
+}
+
+QPageLayout PortalPrinter::pageLayoutFromPortalResults(const QVariantMap &results) {
+    QPageLayout layout = defaultPageLayout();
+    const QVariantMap setup = extractNestedMap(results.value(QStringLiteral("page-setup")));
+    const QVariantMap settings = extractNestedMap(results.value(QStringLiteral("settings")));
+
+    const double widthMm = setup.value(QStringLiteral("Width")).toDouble();
+    const double heightMm = setup.value(QStringLiteral("Height")).toDouble();
+    if (widthMm > 20.0 && heightMm > 20.0)
+        layout.setPageSize(QPageSize(QSizeF(widthMm, heightMm), QPageSize::Millimeter));
+
+    QString orient = setup.value(QStringLiteral("Orientation")).toString().toLower();
+    if (orient.isEmpty())
+        orient = settings.value(QStringLiteral("orientation")).toString().toLower();
+    if (orient.contains(QStringLiteral("landscape")))
+        layout.setOrientation(QPageLayout::Landscape);
+    else if (orient.contains(QStringLiteral("portrait")))
+        layout.setOrientation(QPageLayout::Portrait);
+
+    const bool hasMargins = setup.contains(QStringLiteral("MarginLeft"))
+        || setup.contains(QStringLiteral("MarginTop"))
+        || setup.contains(QStringLiteral("MarginRight"))
+        || setup.contains(QStringLiteral("MarginBottom"));
+    if (hasMargins) {
+        const QMarginsF m(
+            std::max(0.0, setup.value(QStringLiteral("MarginLeft"), 18.0).toDouble()),
+            std::max(0.0, setup.value(QStringLiteral("MarginTop"), 18.0).toDouble()),
+            std::max(0.0, setup.value(QStringLiteral("MarginRight"), 18.0).toDouble()),
+            std::max(0.0, setup.value(QStringLiteral("MarginBottom"), 18.0).toDouble()));
+        layout.setUnits(QPageLayout::Millimeter);
+        layout.setMargins(m);
+    }
+    return layout;
+}
+
+bool PortalPrinter::renderPdf(const QString &text, QIODevice *device, const QPageLayout &pageLayout) {
     if (!device || !device->isOpen())
         return false;
 
     QPdfWriter writer(device);
-    writer.setPageLayout(QPageLayout(QPageSize(QPageSize::A4),
-                                     QPageLayout::Portrait,
-                                     QMarginsF(18, 18, 18, 18),
-                                     QPageLayout::Millimeter));
+    writer.setPageLayout(pageLayout);
     writer.setResolution(300);
 
     QTextDocument doc;
@@ -122,13 +174,13 @@ void PortalPrinter::handlePrepareResponse(uint response, const QVariantMap &resu
     }
 
     const uint printToken = results.value(QStringLiteral("token")).toUInt();
-    sendPdfToPortal(printToken);
+    sendPdfToPortal(printToken, pageLayoutFromPortalResults(results));
 }
 
-void PortalPrinter::sendPdfToPortal(uint token) {
+void PortalPrinter::sendPdfToPortal(uint token, const QPageLayout &pageLayout) {
     m_pdfFile = std::make_unique<QTemporaryFile>(
         QDir::tempPath() + QStringLiteral("/gonzo-writer-print-XXXXXX.pdf"));
-    if (!m_pdfFile->open() || !renderPdf(m_text, m_pdfFile.get())) {
+    if (!m_pdfFile->open() || !renderPdf(m_text, m_pdfFile.get(), pageLayout)) {
         cleanup();
         emit printFailed(tr("Could not render PDF for printing."));
         return;
@@ -171,6 +223,17 @@ void PortalPrinter::sendPdfToPortal(uint token) {
                 if (reply.isError()) {
                     cleanup();
                     emit printFailed(tr("Printing failed: %1").arg(reply.error().message()));
+                    return;
+                }
+                const QString actual = reply.value().path();
+                if (!actual.isEmpty() && actual != m_requestPath) {
+                    m_bus.disconnect(QStringLiteral("org.freedesktop.portal.Desktop"), m_requestPath,
+                                     QStringLiteral("org.freedesktop.portal.Request"), QStringLiteral("Response"),
+                                     this, SLOT(handlePrintResponse(uint,QVariantMap)));
+                    m_requestPath = actual;
+                    m_bus.connect(QStringLiteral("org.freedesktop.portal.Desktop"), m_requestPath,
+                                  QStringLiteral("org.freedesktop.portal.Request"), QStringLiteral("Response"),
+                                  this, SLOT(handlePrintResponse(uint,QVariantMap)));
                 }
             });
 }

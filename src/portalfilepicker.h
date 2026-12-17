@@ -29,7 +29,7 @@ private:
     void requestFile(const QString &method, const QString &title, QVariantMap options, Action action);
     bool connectToRequestPath(const QString &path);
     void clearPending();
-    void closePendingRequest();
+    void closePendingRequest(bool emitCancelled = true);
 
     QDBusConnection m_bus;
     QString m_pendingPath;

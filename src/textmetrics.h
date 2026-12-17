@@ -28,6 +28,7 @@ public:
 
     int wordCount() const;
     int length() const;
+    int nodeCount() const;
 
     void reset(const QString &text);
     // Call right after the backing QString has been updated with `charsRemoved`

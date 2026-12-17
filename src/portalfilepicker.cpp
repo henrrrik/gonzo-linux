@@ -89,7 +89,7 @@ PortalFilePicker::PortalFilePicker(QObject *parent, const QDBusConnection &bus)
 }
 
 PortalFilePicker::~PortalFilePicker() {
-    closePendingRequest();
+    closePendingRequest(false);
 }
 
 void PortalFilePicker::openDocument(const QString &folder) {
@@ -190,7 +190,7 @@ void PortalFilePicker::clearPending() {
     m_pendingAction = Action::None;
 }
 
-void PortalFilePicker::closePendingRequest() {
+void PortalFilePicker::closePendingRequest(bool emitCancelled) {
     const Action prevAction = m_pendingAction;
     if (m_pendingWatcher) {
         m_pendingWatcher->deleteLater();
@@ -205,7 +205,7 @@ void PortalFilePicker::closePendingRequest() {
         m_bus.asyncCall(closeMsg);
     }
     clearPending();
-    if (prevAction != Action::None)
+    if (emitCancelled && prevAction != Action::None)
         emit cancelled(prevAction == Action::Save);
 }
 

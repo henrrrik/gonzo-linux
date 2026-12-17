@@ -100,10 +100,15 @@ void Translator::reload() {
         m_watcher.removePaths(paths);
 
     const QString directory = QFileInfo(m_languageFile).absolutePath();
-    if (QFileInfo::exists(directory))
-        m_watcher.addPath(directory);
-    if (QFileInfo::exists(m_languageFile))
-        m_watcher.addPath(m_languageFile);
+    QString ancestor = directory;
+    while (!QFileInfo::exists(ancestor) && ancestor != QStringLiteral("/"))
+        ancestor = QFileInfo(ancestor).absolutePath();
+    QStringList candidates{ancestor, directory, m_languageFile};
+    candidates.removeDuplicates();
+    for (const auto &path : candidates) {
+        if (QFileInfo::exists(path))
+            m_watcher.addPath(path);
+    }
 
     const QString language = readLanguage(m_languageFile);
     if (language == m_language)

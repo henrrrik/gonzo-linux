@@ -14,17 +14,23 @@ Menu {
     property int wordLength: 0
     property var suggestions: []
     property bool hasMisspelling: false
+    property bool hasSelection: false
 
     signal suggestionPicked(int start, int length, string word)
     signal ignorePicked(string word)
+    signal cutPicked()
+    signal copyPicked()
+    signal pastePicked()
+    signal selectAllPicked()
     signal toggleSpellPicked()
 
-    function openAt(px, py, info) {
+    function openAt(px, py, info, selectionActive) {
         hasMisspelling = Boolean(info && info.misspelled)
         currentWord = hasMisspelling ? info.word : ""
         wordStart = hasMisspelling ? info.start : 0
         wordLength = hasMisspelling ? info.length : 0
         suggestions = hasMisspelling && info.suggestions ? info.suggestions : []
+        hasSelection = Boolean(selectionActive)
         popup(px, py)
     }
 
@@ -56,6 +62,30 @@ Menu {
         visible: menu.hasMisspelling
         height: visible ? implicitHeight : 0
     }
+
+    MenuItem {
+        text: qsTr("Cut")
+        enabled: menu.hasSelection
+        onTriggered: menu.cutPicked()
+    }
+
+    MenuItem {
+        text: qsTr("Copy")
+        enabled: menu.hasSelection
+        onTriggered: menu.copyPicked()
+    }
+
+    MenuItem {
+        text: qsTr("Paste")
+        onTriggered: menu.pastePicked()
+    }
+
+    MenuItem {
+        text: qsTr("Select All")
+        onTriggered: menu.selectAllPicked()
+    }
+
+    MenuSeparator {}
 
     MenuItem {
         text: backend.spellCheckEnabled ? qsTr("Spell check off") : qsTr("Spell check on")

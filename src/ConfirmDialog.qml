@@ -10,6 +10,7 @@ Dialog {
     property string primaryText: ""
     property string secondaryText: ""
     property string cancelText: qsTr("Cancel")
+    property bool actionTaken: false
 
     signal primaryClicked()
     signal secondaryClicked()
@@ -19,6 +20,14 @@ Dialog {
     anchors.centerIn: parent
     width: Math.min(440, parent ? parent.width - 48 : 440)
     padding: 20
+
+    onOpened: actionTaken = false
+    onClosed: {
+        if (!actionTaken) {
+            actionTaken = true
+            cancelled()
+        }
+    }
 
     Material.theme: theme.darkMode ? Material.Dark : Material.Light
     Material.accent: theme.accent
@@ -64,6 +73,7 @@ Dialog {
                 font.family: backend.fontFamily
                 font.pixelSize: 12
                 onClicked: {
+                    dlg.actionTaken = true
                     dlg.close()
                     dlg.cancelled()
                 }
@@ -76,6 +86,7 @@ Dialog {
                 font.family: backend.fontFamily
                 font.pixelSize: 12
                 onClicked: {
+                    dlg.actionTaken = true
                     dlg.close()
                     dlg.secondaryClicked()
                 }
@@ -89,6 +100,7 @@ Dialog {
                 Material.background: theme.accent
                 Material.foreground: theme.accentForeground
                 onClicked: {
+                    dlg.actionTaken = true
                     dlg.close()
                     dlg.primaryClicked()
                 }

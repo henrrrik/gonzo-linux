@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QElapsedTimer>
+#include <QMetaProperty>
 #include <QObject>
 #include <QPointer>
 #include <QTimer>
@@ -102,6 +103,9 @@ private:
 
     QPointer<QObject> m_flickable;
     QPointer<QQuickWindow> m_window;
+    QMetaProperty m_contentYProp;
+    QMetaProperty m_contentHeightProp;
+    QMetaProperty m_heightProp;
     qreal m_stepPixels = 120.0;
     bool m_debugScroll = false;
     qreal m_zoomAccum = 0.0;

@@ -48,11 +48,17 @@ struct TextMutation {
     }
 };
 
+struct ParagraphAnalysis {
+    QList<MarkdownSpan> spans;
+    QList<TextRange> spellingExclusions;
+};
+
 // Paragraph-local Markdown scanner ported from henrrrik/gonzo-mac.
 // Markers stay visible so source, selection, accessibility, and saved text agree.
 namespace Markdown {
 constexpr int kMaxParagraphLength = 4096;
 
+ParagraphAnalysis analyzeParagraph(const QString &paragraph);
 QList<MarkdownSpan> spans(const QString &text);
 QList<MarkdownSpan> paragraphSpans(const QString &paragraph);
 QList<TextRange> spellingExclusions(const QString &text);
